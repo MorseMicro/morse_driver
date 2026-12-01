@@ -141,6 +141,7 @@ endif
 obj-$(CONFIG_WLAN_VENDOR_MORSE) += morse.o
 
 morse-y = mac.o
+morse-y += crc7_compat.o
 morse-y += init.o
 morse-y += debug.o
 morse-$(CONFIG_MAC80211_DEBUGFS) += debugfs_sta.o
