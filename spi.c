@@ -14,6 +14,7 @@
 #include <linux/crc-itu-t.h>
 #include <linux/spi/spi.h>
 #include <linux/gpio.h>
+#include <linux/gpio/consumer.h>
 
 #include "morse.h"
 #include "debug.h"
@@ -299,6 +300,27 @@ static int morse_spi_xfer(struct morse_spi *mspi, unsigned int len)
 static void morse_spi_initsequence(struct morse_spi *mspi)
 {
 	struct spi_device *spi = mspi->spi;
+
+#if KERNEL_VERSION(6, 4, 0) <= LINUX_VERSION_CODE && !defined(SPI_CONTROLLER_ENABLE_CS_GPIOD)
+	/*
+	 * Newer kernels ignore SPI_CS_HIGH for GPIO chip selects (polarity is owned by gpiolib),
+	 * so the training burst would go out with CS asserted and the chip ends up framing every
+	 * transfer 2 bits off (seen on Raspberry Pi 5 / RP1). spi_transfer.cs_off is no use either:
+	 * the DesignWare controller stops clocking without its slave-enable. So release the CS GPIO
+	 * (input, the pin's pull-up holds it high) for the burst, then drive it again.
+	 */
+	{
+		struct gpio_desc *cs = spi_get_csgpiod(spi, 0);
+
+		if (cs) {
+			memset(mspi->data, 0xFF, MM610X_BUF_SIZE);
+			gpiod_direction_input(cs);
+			morse_spi_xfer(mspi, 18);
+			gpiod_direction_output(cs, 0);	/* logical 0 = deasserted */
+			return;
+		}
+	}
+#endif
 
 	spi->mode |= SPI_CS_HIGH;
 	if (spi_setup(spi) != 0) {
