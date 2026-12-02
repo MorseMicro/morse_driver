@@ -20,6 +20,10 @@ ccflags-y += -Wno-stringop-truncation -Wmaybe-uninitialized -Wno-missing-attribu
 endif
 ccflags-y += "-DMORSE_VERSION=$(MORSE_VERSION)"
 ccflags-y += -I$(KERNEL_SRC)
+# Some vendor 6.1 kernels (e.g. Rockchip's) backport the 6.2 cfg80211_port_authorized() signature.
+ifneq ($(shell grep -s td_bitmap $(srctree)/include/net/cfg80211.h),)
+ccflags-y += -DMORSE_CFG80211_PORT_AUTH_TD_BITMAP
+endif
 ccflags-$(CONFIG_MORSE_SDIO) += "-DCONFIG_MORSE_SDIO"
 ccflags-$(CONFIG_MORSE_SPI) += "-DCONFIG_MORSE_SPI"
 ccflags-$(CONFIG_MORSE_USB) += "-DCONFIG_MORSE_USB"
