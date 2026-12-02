@@ -205,6 +205,13 @@ module_param_string(country, country, sizeof(country), 0644);
 MODULE_PARM_DESC(country,
 "The ISO/IEC alpha2 country code for the country in which this device is currently operating.");
 
+/* Keep the 'country' parameter even when userspace sets another regdom (e.g. cfg80211
+ * ieee80211_regdom=BR for the onboard Wi-Fi) that the board's BCF does not cover.
+ */
+static bool ignore_user_regdom;
+module_param(ignore_user_regdom, bool, 0644);
+MODULE_PARM_DESC(ignore_user_regdom, "Ignore userspace regulatory domain changes");
+
 /* Set limit on rate chain: could be 1, 2, 3 or 4 */
 static uint max_rates __read_mostly = INIT_MAX_RATES_NUM;
 module_param(max_rates, uint, 0644);
@@ -7609,6 +7616,13 @@ static void morse_reg_notifier(struct wiphy *wiphy, struct regulatory_request *r
 	}
 
 	MORSE_INFO(mors, "Regulatory notification received on %s\n", wiphy_name(wiphy));
+
+	if (ignore_user_regdom) {
+		MORSE_INFO(mors, "Ignoring regulatory change to %c%c, keeping %c%c\n",
+			   request->alpha2[0], request->alpha2[1],
+			   mors->country[0], mors->country[1]);
+		return;
+	}
 
 	if (request->initiator != NL80211_REGDOM_SET_BY_USER ||
 	    request->user_reg_hint_type != NL80211_USER_REG_HINT_USER) {
