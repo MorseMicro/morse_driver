@@ -511,7 +511,13 @@ static int morse_ndev_open(struct net_device *dev)
 	mutex_lock(&mors->lock);
 
 	if (mors->reuse_vif) {
+		bool autoconnect;
+
 		MORSE_DBG(mors, "%s: reusing VIF\n", __func__);
+		ret = morse_cmd_get_autoconnect(mors, &autoconnect);
+		if (ret)
+			goto out;
+		mors_vif->autoconnect = autoconnect;
 	} else {
 		MORSE_DBG(mors, "%s: adding new VIF\n", __func__);
 		ret = morse_wiphy_add_if(mors, mors_vif, dev, wdev);
@@ -1164,16 +1170,9 @@ static int morse_wiphy_connect(struct wiphy *wiphy, struct net_device *ndev,
 		params.sae_pwd_len = sme->crypto.sae_pwd_len;
 	}
 
-	if (sme->crypto.akm_suites[0] &&
-	    sme->crypto.akm_suites[0] != WLAN_AKM_SUITE_OWE &&
-	    sme->crypto.akm_suites[0] != WLAN_AKM_SUITE_SAE) {
-		ret = -EOPNOTSUPP;
-		goto out;
-	}
-
 	switch (sme->auth_type) {
 	case NL80211_AUTHTYPE_OPEN_SYSTEM:
-		if (sme->crypto.akm_suites[0] == WLAN_AKM_SUITE_OWE)
+		if (sme->crypto.wpa_versions)
 			params.auth_type = MORSE_CMD_CONNECT_AUTH_TYPE_OWE;
 		else
 			params.auth_type = MORSE_CMD_CONNECT_AUTH_TYPE_OPEN;
@@ -2225,12 +2224,6 @@ int morse_wiphy_init(struct morse *mors)
 		WLAN_CIPHER_SUITE_CCMP,
 		WLAN_CIPHER_SUITE_AES_CMAC,
 	};
-#if KERNEL_VERSION(5, 1, 0) <= MAC80211_VERSION_CODE
-	static const u32 morse_wiphy_akm_suites[] = {
-		WLAN_AKM_SUITE_SAE,
-		WLAN_AKM_SUITE_OWE,
-	};
-#endif
 
 	memcpy(wiphy->perm_addr, mors->macaddr, ETH_ALEN);
 
@@ -2244,11 +2237,6 @@ int morse_wiphy_init(struct morse *mors)
 
 	wiphy->cipher_suites = morse_wiphy_cipher_suites;
 	wiphy->n_cipher_suites = ARRAY_SIZE(morse_wiphy_cipher_suites);
-
-#if KERNEL_VERSION(5, 1, 0) <= MAC80211_VERSION_CODE
-	wiphy->akm_suites = morse_wiphy_akm_suites;
-	wiphy->n_akm_suites = ARRAY_SIZE(morse_wiphy_akm_suites);
-#endif
 
 	mors->extra_tx_offset = FULLMAC_EXTRA_TX_OFFSET;
 	mors->rts_allowed = true;

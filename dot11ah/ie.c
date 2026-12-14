@@ -67,6 +67,7 @@ static const u8 morse_ext_s1g_short_beacon_ies_order[] = {
 		WLAN_EID_SSID,
 		WLAN_EID_RSN,
 		WLAN_EID_RSNX,
+		WLAN_EID_VENDOR_SPECIFIC,
 };
 
 /* For probe request the next are not allowed for S1G:

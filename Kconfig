@@ -1,6 +1,7 @@
 config WLAN_VENDOR_MORSE
 	tristate "Morse Micro driver"
 	select WANT_DEV_COREDUMP
+	select CRC7
 	help
 	  If you have a wireless card belonging to this class, say Y.
 

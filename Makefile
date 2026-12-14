@@ -8,7 +8,7 @@ else
 endif
 
 # Set 0 to a version number. This is done to match the Linux expectations
-override MORSE_VERSION = "0-rel_mm8108_2_3_1_2026_Nov_12"
+override MORSE_VERSION = "0-rel_mm6108_2_3_0_2026_Nov_08"
 
 USING_CLANG := $(shell $(CC) -v 2>&1 | grep -c "clang version")
 

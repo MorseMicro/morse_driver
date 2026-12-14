@@ -1103,6 +1103,7 @@ struct morse_watchdog {
  * @gpio: GPIO being pulsed.
  * @flags: Configuration flags (MORSE_CMD_HEARTBEAT_FLAGS_*).
  * @pulse_width_ms: Pulse width (msecs), 0 for the firmware default.
+ * @min_interval_ms: Minimum gap between two pulses (msecs), 0 to pulse on every wake.
  */
 struct morse_heartbeat {
 	bool enabled;
@@ -1110,6 +1111,7 @@ struct morse_heartbeat {
 	s32 gpio;
 	u32 flags;
 	u32 pulse_width_ms;
+	u32 min_interval_ms;
 };
 
 struct morse_stale_tx_status {

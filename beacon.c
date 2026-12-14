@@ -308,6 +308,12 @@ void morse_beacon_insert_ies(struct morse_vif *mors_vif,
 	}
 
 	morse_mbssid_insert_ie(mors_vif, mors, ies_mask);
+
+	if (short_beacon)
+		/* Clear the default WMM vendor IE in short beacons */
+		morse_dot11_clear_eid_from_ies_mask(ies_mask, WLAN_EID_VENDOR_SPECIFIC);
+
+	/* Insert the custom vendor IEs (for both short and long beacons) */
 	morse_vendor_ie_add_ies(mors_vif, ies_mask, MORSE_VENDOR_IE_TYPE_BEACON);
 
 	mesh = mors_vif->mesh;

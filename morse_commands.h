@@ -17,7 +17,7 @@
 #define __sle64 __le64
 
 #define MORSE_CMD_SEMVER_MAJOR 57
-#define MORSE_CMD_SEMVER_MINOR 31
+#define MORSE_CMD_SEMVER_MINOR 32
 #define MORSE_CMD_SEMVER_PATCH 0
 
 #define MORSE_CMD_TYPE_REQ  BIT(0)
@@ -2162,6 +2162,9 @@ enum morse_cmd_heartbeat_opcode {
  * @flags: Configuration flags [MORSE_CMD_HEARTBEAT_FLAGS_*]. Ignored for a get or a disable.
  * @pulse_width_ms: Pulse width in milliseconds, 0 for the default (1 ms). Ignored for a get or a
  *                  disable.
+ * @min_interval_ms: Minimum gap between two pulses, in milliseconds. The chip does not pulse on a
+ *                   wake that comes sooner than this after the last pulse. 0 pulses on every wake.
+ *                   Must be less than interval_ms. Ignored for a get or a disable.
  *
  * Enable, disable or read back the heartbeat configuration. An enable is rejected while the
  * heartbeat is already enabled, so changing the interval, GPIO or polarity takes a disable followed
@@ -2174,6 +2177,7 @@ struct morse_cmd_req_heartbeat {
 	__sle32 gpio;
 	__le32 flags;
 	__le32 pulse_width_ms;
+	__le32 min_interval_ms;
 } __packed;
 
 /**
@@ -2183,6 +2187,7 @@ struct morse_cmd_req_heartbeat {
  * @flags: Active configuration flags [MORSE_CMD_HEARTBEAT_FLAGS_*]
  * @pulse_count: Number of pulses emitted since the heartbeat was last enabled
  * @pulse_width_ms: Active pulse width in milliseconds, 0 if disabled
+ * @min_interval_ms: Active minimum gap between two pulses in milliseconds, 0 if disabled
  *
  * The heartbeat configuration in force after this command was applied.
  */
@@ -2194,6 +2199,7 @@ struct morse_cmd_resp_heartbeat {
 	__le32 flags;
 	__le32 pulse_count;
 	__le32 pulse_width_ms;
+	__le32 min_interval_ms;
 } __packed;
 
 /**

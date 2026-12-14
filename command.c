@@ -1382,6 +1382,7 @@ static int morse_cmd_vendor_heartbeat(struct morse *mors,
 {
 	int ret;
 	bool has_width;
+	bool has_min;
 	const struct morse_cmd_req_heartbeat *hb_req =
 		(const struct morse_cmd_req_heartbeat *)req;
 	struct morse_cmd_resp_heartbeat *hb_resp =
@@ -1401,6 +1402,11 @@ static int morse_cmd_vendor_heartbeat(struct morse *mors,
 		    offsetofend(struct morse_cmd_resp_heartbeat, pulse_width_ms);
 	mors->heartbeat.pulse_width_ms = has_width ? le32_to_cpu(hb_resp->pulse_width_ms) : 0;
 
+	/* Older firmware ends the response before the minimum gap */
+	has_min = sizeof(hb_resp->hdr) + le16_to_cpu(hb_resp->hdr.len) >=
+		  offsetofend(struct morse_cmd_resp_heartbeat, min_interval_ms);
+	mors->heartbeat.min_interval_ms = has_min ? le32_to_cpu(hb_resp->min_interval_ms) : 0;
+
 	switch (le32_to_cpu(hb_req->opcode)) {
 	case MORSE_CMD_HEARTBEAT_OPCODE_ENABLE:
 		mors->heartbeat.enabled = true;
@@ -1412,10 +1418,11 @@ static int morse_cmd_vendor_heartbeat(struct morse *mors,
 		break;
 	}
 
-	MORSE_DBG(mors, "%s: heartbeat %s (interval:%u ms gpio:%d flags:0x%x width:%u ms)\n",
+	MORSE_DBG(mors,
+		  "%s: heartbeat %s (interval:%u ms min:%u ms gpio:%d flags:0x%x width:%u ms)\n",
 		  __func__, mors->heartbeat.enabled ? "enabled" : "disabled",
-		  mors->heartbeat.interval_ms, mors->heartbeat.gpio,
-		  mors->heartbeat.flags, mors->heartbeat.pulse_width_ms);
+		  mors->heartbeat.interval_ms, mors->heartbeat.min_interval_ms,
+		  mors->heartbeat.gpio, mors->heartbeat.flags, mors->heartbeat.pulse_width_ms);
 
 	return ret;
 }
@@ -1435,6 +1442,7 @@ void morse_cmd_heartbeat_restore(struct morse *mors)
 	req.gpio = cpu_to_le32(mors->heartbeat.gpio);
 	req.flags = cpu_to_le32(mors->heartbeat.flags);
 	req.pulse_width_ms = cpu_to_le32(mors->heartbeat.pulse_width_ms);
+	req.min_interval_ms = cpu_to_le32(mors->heartbeat.min_interval_ms);
 
 	ret = morse_cmd_tx(mors, NULL, (struct morse_cmd_req *)&req, 0, 0, __func__);
 	if (ret) {
@@ -1442,9 +1450,9 @@ void morse_cmd_heartbeat_restore(struct morse *mors)
 		return;
 	}
 
-	MORSE_INFO(mors, "Heartbeat restored (interval:%u ms gpio:%d width:%u ms)\n",
-		   mors->heartbeat.interval_ms, mors->heartbeat.gpio,
-		   mors->heartbeat.pulse_width_ms);
+	MORSE_INFO(mors, "Heartbeat restored (interval:%u ms min:%u ms gpio:%d width:%u ms)\n",
+		   mors->heartbeat.interval_ms, mors->heartbeat.min_interval_ms,
+		   mors->heartbeat.gpio, mors->heartbeat.pulse_width_ms);
 }
 
 static int morse_cmd_vendor_force_power_mode(struct morse *mors, struct morse_cmd_resp_vendor *resp,
@@ -3065,6 +3073,25 @@ int morse_cmd_set_autoconnect(struct morse *mors, bool autoconnect)
 	req.value = cpu_to_le32(autoconnect ? 1 : 0);
 
 	return morse_cmd_tx(mors, NULL, (struct morse_cmd_req *)&req, 0, 0, __func__);
+}
+
+int morse_cmd_get_autoconnect(struct morse *mors, bool *autoconnect)
+{
+	int ret;
+	struct morse_cmd_req_get_set_generic_param req = {
+		.param_id = cpu_to_le32(MORSE_CMD_PARAM_ID_AUTOCONNECT),
+		.action = cpu_to_le32(MORSE_CMD_PARAM_ACTION_GET),
+	};
+	struct morse_cmd_resp_get_set_generic_param resp;
+
+	morse_cmd_init(mors, &req.hdr, MORSE_CMD_ID_GET_SET_GENERIC_PARAM, 0, sizeof(req));
+
+	ret = morse_cmd_tx(mors, (struct morse_cmd_resp *)&resp, (struct morse_cmd_req *)&req,
+			   sizeof(resp), 0, __func__);
+
+	*autoconnect = le32_to_cpu(resp.value);
+
+	return ret;
 }
 
 int morse_cmd_set_pre_assoc_offchan_ps(struct morse *mors, bool allow)

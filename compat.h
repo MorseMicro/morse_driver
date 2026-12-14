@@ -13,6 +13,11 @@
 #pragma once
 #include <linux/version.h>
 #include <linux/random.h>
+#if KERNEL_VERSION(4, 14, 0) <= LINUX_VERSION_CODE
+#include <linux/umh.h>
+#else
+#include <linux/kmod.h>
+#endif
 #if KERNEL_VERSION(4, 11, 0) <= LINUX_VERSION_CODE
 #include <linux/refcount.h>
 #else
@@ -198,9 +203,3 @@ static inline void morse_wiphy_radio_deinit(struct wiphy *wiphy)
 	wiphy->n_radio = 0;
 #endif
 }
-
-#if KERNEL_VERSION(5, 7, 0) > MAC80211_VERSION_CODE
-#ifndef WLAN_AKM_SUITE_OWE
-#define WLAN_AKM_SUITE_OWE	SUITE(0x000FAC, 18)
-#endif
-#endif

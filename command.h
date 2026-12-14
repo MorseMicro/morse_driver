@@ -301,6 +301,7 @@ int morse_cmd_get_rts_threshold(struct morse *mors, u32 *rts_threshold);
 int morse_cmd_set_rts_threshold(struct morse *mors, u32 rts_threshold);
 int morse_cmd_set_cts_to_self(struct morse *mors, bool enabled);
 int morse_cmd_set_channelization_scheme(struct morse *mors, u32 scheme);
+int morse_cmd_get_autoconnect(struct morse *mors, bool *autoconnect);
 int morse_cmd_set_autoconnect(struct morse *mors, bool autoconnect);
 
 /**
