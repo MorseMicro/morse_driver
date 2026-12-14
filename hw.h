@@ -90,6 +90,10 @@
 #define MORSE_REG_MTIME_UPPER(mors)	((mors)->cfg->regs->mtime_upper)
 #define MORSE_REG_MTIME_LOWER(mors)	((mors)->cfg->regs->mtime_lower)
 
+/** Bit 14 for a change in FNO status */
+#define MORSE_INT_FNO_STATUS_NUM		(14)
+#define MORSE_INT_FNO_STATUS			BIT(MORSE_INT_FNO_STATUS_NUM)
+
 #define MORSE_PAGER_BYPASS_TX_STATUS_IRQ_NUM		(15)
 #define MORSE_PAGER_IRQ_BYPASS_TX_STATUS_AVAILABLE	BIT(MORSE_PAGER_BYPASS_TX_STATUS_IRQ_NUM)
 
@@ -97,7 +101,15 @@
 #define MORSE_INT_BEACON_VIF_MASK_ALL		(GENMASK(24, 17))
 #define MORSE_INT_BEACON_BASE_NUM			(17)
 
-/** BIT 25 and 26 are unused */
+/** Bit 25 for transmit queue traffic control pause */
+#define MORSE_INT_TRAFFIC_CONTROL_PAUSE_NUM	(25)
+#define MORSE_INT_TRAFFIC_CONTROL_PAUSE		BIT(MORSE_INT_TRAFFIC_CONTROL_PAUSE_NUM)
+/** Bit 26 for transmit queue traffic control resume */
+#define MORSE_INT_TRAFFIC_CONTROL_RESUME_NUM	(26)
+#define MORSE_INT_TRAFFIC_CONTROL_RESUME	BIT(MORSE_INT_TRAFFIC_CONTROL_RESUME_NUM)
+/** Mask for all traffic control interrupts */
+#define MORSE_INT_TRAFFIC_CONTROL_MASK	(MORSE_INT_TRAFFIC_CONTROL_PAUSE | \
+					 MORSE_INT_TRAFFIC_CONTROL_RESUME)
 
 /** Bit 27 Chip to Host stop notify */
 #define MORSE_INT_HW_STOP_NOTIFICATION_NUM	(27)
@@ -517,11 +529,6 @@ struct morse_hw_cfg {
 		bool has_1500_byte_limit;
 	} amsdu;
 
-	/**
-	 * @ampdu_feedback_enabled: Indicated if AMPDU feedback is enabled
-	 */
-	bool ampdu_feedback_enabled;
-
 	/** Host GPIO config */
 	struct morse_gpios gpios;
 
@@ -592,6 +599,56 @@ int morse_hw_reset(int reset_pin);
  *  false if any step fails
  */
 bool is_otp_xtal_wait_supported(struct morse *mors);
+
+/**
+ * morse_hw_enable_traffic_control_interrupts - Enable/Disable chip->host traffic control IRQs.
+ *
+ * @mors: morse config struct
+ * @enable: true to enable
+ *
+ * Return: 0 on success else error return code.
+ */
+int morse_hw_enable_traffic_control_interrupts(struct morse *mors, bool enable);
+
+/**
+ * morse_hw_enable_fno_status_interrupt() - Enable/Disable the chip->host FNO status IRQ.
+ *
+ * @mors: morse config struct
+ * @enable: true to enable
+ *
+ * Return: 0 on success else error return code.
+ */
+int morse_hw_enable_fno_status_interrupt(struct morse *mors, bool enable);
+
+/**
+ * morse_hw_traffic_control_notify() - Record a traffic control request from the chip
+ *
+ * Replaces any previously recorded (unserviced) request and schedules the work
+ * handler. Callable from IRQ thread or event context.
+ *
+ * @mors: morse config struct
+ * @pause: true to block further TX enqueue, false to resume
+ * @sources: bitmask of traffic control sources (MORSE_CMD_UMAC_TRAFFIC_CONTROL_SOURCE_*)
+ */
+void morse_hw_traffic_control_notify(struct morse *mors, bool pause, u32 sources);
+
+/**
+ * morse_hw_traffic_control_reset() - Discard any pending traffic control state
+ *
+ * Cancels pending work, clears recorded requests and releases the watchdog if
+ * traffic control had paused it. Used when the chip is (re)started and can no
+ * longer be relied on to send a matching resume.
+ *
+ * @mors: morse config struct
+ */
+void morse_hw_traffic_control_reset(struct morse *mors);
+
+/**
+ * morse_hw_traffic_control_work() - Work handler for traffic control updates
+ *
+ * @work: Work context (on ChipWQ).
+ */
+void morse_hw_traffic_control_work(struct work_struct *work);
 
 /**
  * morse_hw_enable_stop_notifications - Enable/Disable chip->host notification on stop.

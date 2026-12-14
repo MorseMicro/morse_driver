@@ -150,6 +150,26 @@ static u32 get_sta_link_rate_bps(const struct morse_rc_sta *mrc_sta)
 	return mmrc_calculate_theoretical_throughput(rate);
 }
 
+static void morse_rc_sta_set_last_best_rate(struct morse_sta *msta, struct mmrc_rate rate)
+{
+	BUILD_BUG_ON(sizeof(struct mmrc_rate) != sizeof(u32));
+	WRITE_ONCE(msta->last_best_rate, rate);
+}
+
+void morse_rc_sta_init_last_best_rate(struct morse_sta *msta)
+{
+	struct mmrc_rate rate = { .rate = MMRC_MCS_UNUSED };
+
+	morse_rc_sta_set_last_best_rate(msta, rate);
+}
+
+bool morse_rc_sta_get_last_best_rate(struct morse_sta *msta, struct mmrc_rate *rate)
+{
+	*rate = READ_ONCE(msta->last_best_rate);
+
+	return rate->rate != MMRC_MCS_UNUSED;
+}
+
 static void morse_rc_work(struct work_struct *w)
 {
 	struct morse_rc *mrc = container_of(to_delayed_work(w), struct morse_rc, dwork);
@@ -165,6 +185,7 @@ static void morse_rc_work(struct work_struct *w)
 		last_bps = get_sta_link_rate_bps(mrc_sta);
 		mrc_sta->last_update = (unsigned long)jiffies;
 		mmrc_update(mrc_sta->tb);
+		morse_rc_sta_set_last_best_rate(msta, mmrc_sta_get_best_rate(mrc_sta->tb));
 		current_bps = get_sta_link_rate_bps(mrc_sta);
 
 		if (current_bps && last_bps != current_bps)
@@ -394,6 +415,7 @@ int morse_rc_sta_add(struct morse *mors, struct ieee80211_vif *vif, struct ieee8
 	msta->rc.tb = tb;
 	list_add(&msta->rc.list, &mors->mrc.stas);
 	msta->rc.last_update = jiffies;
+	morse_rc_sta_set_last_best_rate(msta, mmrc_sta_get_best_rate(tb));
 
 	spin_unlock_bh(&mors->mrc.lock);
 
@@ -412,7 +434,9 @@ static void morse_rc_update_mcast_rate(struct morse_vif *mors_vif, struct morse_
 	if (!mors_vif->enable_multicast_rate_control)
 		return;
 
-	best_rate = mmrc_sta_get_best_rate(msta->rc.tb);
+	if (!morse_rc_sta_get_last_best_rate(msta, &best_rate))
+		return;
+
 	best_tp = mmrc_calculate_theoretical_throughput(best_rate);
 
 	if (mors_vif->mcast_tx_rate_throughput > best_tp ||
@@ -550,6 +574,7 @@ void morse_rc_sta_remove(struct morse *mors, struct ieee80211_sta *sta)
 		kfree(msta->rc.tb);
 		msta->rc.tb = NULL;
 	}
+	morse_rc_sta_init_last_best_rate(msta);
 	spin_unlock_bh(&mors->mrc.lock);
 }
 
@@ -621,7 +646,9 @@ static void rc_find_lowest_mcast_rate(void *data, struct ieee80211_sta *sta)
 	if (msta->vif != iter_data->on_vif)
 		return;
 
-	rate = mmrc_sta_get_best_rate(msta->rc.tb);
+	if (!morse_rc_sta_get_last_best_rate(msta, &rate))
+		return;
+
 	throughput = mmrc_calculate_theoretical_throughput(rate);
 
 	if (!iter_data->is_set || iter_data->throughput > throughput) {
@@ -846,19 +873,21 @@ void morse_rc_sta_feedback_rates(struct morse *mors, struct sk_buff *skb,
 		goto exit;
 
 	if (msta) {
+		struct mmrc_rate tx_rate = {
+			.bw = rates.rates[0].bw,
+			.rate = rates.rates[0].rate,
+			.ss = rates.rates[0].ss,
+			.guard = rates.rates[0].guard,
+		};
+		struct mmrc_rate best_rate;
+
 		/* Save the rate information. This will be used to update station's tx rate stats */
-		msta->last_sta_tx_rate.bw = rates.rates[0].bw;
-		msta->last_sta_tx_rate.rate = rates.rates[0].rate;
-		msta->last_sta_tx_rate.ss = rates.rates[0].ss;
-		msta->last_sta_tx_rate.guard = rates.rates[0].guard;
+		WRITE_ONCE(msta->last_tx_rate, tx_rate);
 
 		/* Check if the new rate is lowest rate used */
-		if (mors_vif->enable_multicast_rate_control) {
-			u32 best_rate_tp;
-			struct mmrc_rate best_rate;
-
-			best_rate = mmrc_sta_get_best_rate(msta->rc.tb);
-			best_rate_tp = mmrc_calculate_theoretical_throughput(best_rate);
+		if (mors_vif->enable_multicast_rate_control &&
+		    morse_rc_sta_get_last_best_rate(msta, &best_rate)) {
+			u32 best_rate_tp = mmrc_calculate_theoretical_throughput(best_rate);
 
 			if (!mors_vif->mcast_tx_rate_throughput ||
 			    mors_vif->mcast_tx_rate_throughput > best_rate_tp) {
@@ -867,8 +896,8 @@ void morse_rc_sta_feedback_rates(struct morse *mors, struct sk_buff *skb,
 			}
 		}
 
-#ifdef AIRTIME_REPORTING_SUPPORTED
-		if (morse_mac_is_airtime_fairness_enabled()) {
+#ifdef MORSE_AIRTIME_REPORTING_SUPPORTED
+		if (mors->mlme.atf) {
 			tx_airtime = min_t(u64, tx_airtime, U32_MAX);
 			if (tx_airtime)
 				ieee80211_sta_register_airtime(sta, tx_sts->tid, tx_airtime, 0);

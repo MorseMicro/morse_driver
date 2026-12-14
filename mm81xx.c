@@ -117,6 +117,9 @@
 #define FIRMWARE_BOOT_TIMEOUT_MS 550
 
 
+/* Maximum wait time (milliseconds) for FNO firmware to boot/reset */
+#define FIRMWARE_FNO_BOOT_TIMEOUT_MS 1000
+
 /* Initial delay for memory access to work */
 #define MEM_ACCESS_INITIAL_DELAY_MS 60
 
@@ -403,30 +406,43 @@ static void mm81xx_otp_read_disable(struct morse *mors)
  */
 static int mm81xx_otp_read(struct morse *mors, u8 bank_num, u32 *buf, u8 ignore_ecc)
 {
+	int ret;
 	u32 auto_rd_start_tmp;
 	u32 auto_rd_start = 1;
 	int i;
 
-	morse_reg32_write(mors, MM81XX_REG_OTPCTRL_PA, bank_num);
-	morse_reg32_write(mors, MM81XX_REG_OTPCTRL_PECCRDB, ignore_ecc);
+	ret = morse_reg32_write(mors, MM81XX_REG_OTPCTRL_PA, bank_num);
+	if (ret)
+		return ret;
+	ret = morse_reg32_write(mors, MM81XX_REG_OTPCTRL_PECCRDB, ignore_ecc);
+	if (ret)
+		return ret;
+	ret = morse_reg32_read(mors, MM81XX_REG_OTPCTRL_ACTION_AUTO_RD_START, &auto_rd_start_tmp);
+	if (ret)
+		return ret;
 
-	morse_reg32_read(mors, MM81XX_REG_OTPCTRL_ACTION_AUTO_RD_START, &auto_rd_start_tmp);
 	auto_rd_start_tmp &= 0xfffffffe;
-
-	morse_reg32_write(mors, MM81XX_REG_OTPCTRL_ACTION_AUTO_RD_START,
-			  auto_rd_start | auto_rd_start_tmp);
+	ret = morse_reg32_write(mors, MM81XX_REG_OTPCTRL_ACTION_AUTO_RD_START,
+				auto_rd_start | auto_rd_start_tmp);
+	if (ret)
+		return ret;
 
 	/* Attempt reading up to 5 times. */
 	for (i = 0; i < 5 && auto_rd_start; i++) {
 		usleep_range(15, 20);
-		morse_reg32_read(mors, MM81XX_REG_OTPCTRL_ACTION_AUTO_RD_START, &auto_rd_start_tmp);
+		ret = morse_reg32_read(mors, MM81XX_REG_OTPCTRL_ACTION_AUTO_RD_START,
+				       &auto_rd_start_tmp);
+		if (ret)
+			return ret;
 		auto_rd_start = auto_rd_start_tmp & 0x1;
 	}
 
 	if (i == 5)
 		return -EIO;
 
-	morse_reg32_read(mors, MM81XX_REG_OTPCTRL_PDOUT, buf);
+	ret = morse_reg32_read(mors, MM81XX_REG_OTPCTRL_PDOUT, buf);
+	if (ret)
+		return ret;
 
 	return 0;
 }
@@ -544,6 +560,9 @@ static u32 mm81xx_get_cold_boot_time_ms(u32 chip_id)
 {
 	u32 wait_time_ms = FIRMWARE_BOOT_TIMEOUT_MS;
 
+
+	if (is_fno_mode())
+		wait_time_ms = FIRMWARE_FNO_BOOT_TIMEOUT_MS;
 
 	return wait_time_ms;
 }
@@ -993,7 +1012,6 @@ struct morse_hw_cfg mm81xx_cfg = {
 	.get_secureboot_status = mm81xx_get_secureboot_status,
 	.amsdu.enabled = true,
 	.amsdu.has_1500_byte_limit = false,
-	.ampdu_feedback_enabled = false,
 	.gpios.busy = -ENOENT,
 	.gpios.reset = -ENOENT,
 	.gpios.spi_irq = -ENOENT,

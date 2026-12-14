@@ -150,6 +150,15 @@ int morse_cmd_set_cr_bw(struct morse *mors, struct morse_vif *mors_vif, u8 direc
 int morse_cmd_cfg_qos(struct morse *mors, struct morse_queue_params *params, u16 vif_id);
 int morse_cmd_set_bss_color(struct morse *mors, struct morse_vif *mors_vif, u8 color);
 int morse_cmd_health_check(struct morse *mors);
+
+/**
+ * morse_cmd_heartbeat_restore() - Replay the cached heartbeat configuration.
+ *
+ * No-op if the heartbeat is not enabled.
+ *
+ * @mors: Morse chip struct
+ */
+void morse_cmd_heartbeat_restore(struct morse *mors);
 int morse_cmd_arp_offload_update_ip_table(struct morse *mors, u16 vif_id,
 					  int arp_addr_count, __be32 *arp_addr_list);
 int morse_cmd_get_capabilities(struct morse *mors,
@@ -369,6 +378,16 @@ int morse_cmd_probe_response_offload(struct morse *mors, struct morse_vif *mors_
 int morse_cmd_set_ampdu_feedback(struct morse *mors, bool enable);
 
 /**
+ * morse_cmd_set_traffic_control_interrupts() - Configure interrupt based traffic control signals
+ *
+ * @mors: Morse structure.
+ * @enable: Enable chip->host traffic control interrupts when true
+ *
+ * Return: 0 on success, else error code
+ */
+int morse_cmd_set_traffic_control_interrupts(struct morse *mors, bool enable);
+
+/**
  * morse_cmd_set_bss_color_in_s1g_capab() - Set BSS color in S1G capabilities
  *
  * @mors:	Global Morse struct
@@ -379,5 +398,21 @@ int morse_cmd_set_ampdu_feedback(struct morse *mors, bool enable);
 void morse_cmd_set_bss_color_in_s1g_capab(struct morse *mors,
 					struct morse_vif *mors_vif,
 					u8 bss_color);
+
+/**
+ * morse_cmd_set_tx_status_flush_airtime() - Configure TX status flush based on accumulated airtime.
+ *
+ * @mors: Morse structure.
+ * @airtime_us: Accumulated airtime in HW TX status buffer before flush is triggered.
+ */
+int morse_cmd_set_tx_status_flush_airtime(struct morse *mors, u32 airtime_us);
+
+/**
+ * morse_cmd_set_tx_status_flush_timeout() - Configure TX status flush timeout.
+ *
+ * @mors: Morse structure.
+ * @timeout_ms: Time after which the HW TX status buffer will get unconditionally flushed.
+ */
+int morse_cmd_set_tx_status_flush_timeout(struct morse *mors, u32 timeout_ms);
 
 #endif /* !_MORSE_COMMAND_H_ */

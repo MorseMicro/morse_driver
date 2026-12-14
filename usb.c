@@ -8,6 +8,7 @@
 #include <linux/module.h>
 #include <linux/usb.h>
 
+#include "fno.h"
 #include "morse.h"
 #include "mac.h"
 #include "debug.h"
@@ -120,6 +121,8 @@ MODULE_DEVICE_TABLE(usb, morse_usb_table);
 struct uaccess *morse_usb_uaccess;
 #endif
 
+static void morse_urb_cleanup(struct morse *mors);
+
 static void morse_usb_buff_log(struct morse *mors, const char *buf, int length, const char *prefix)
 {
 	int i, n = 0;
@@ -128,7 +131,9 @@ static void morse_usb_buff_log(struct morse *mors, const char *buf, int length, 
 	if (!morse_log_is_enabled(FEATURE_ID_USB, MORSE_MSG_DEBUG))
 		return;
 
-	hex_buf = kzalloc(length * 3, GFP_KERNEL);
+	hex_buf = kzalloc(length * 3 + 1, GFP_KERNEL);
+	if (!hex_buf)
+		return;
 
 	for (i = 0; i < length; i++) {
 		sprintf(&hex_buf[n], "%02X ", buf[i]);
@@ -672,6 +677,7 @@ static const struct morse_bus_ops morse_usb_ops = {
 	.reset = morse_usb_reset_bus,
 	.set_irq = morse_usb_set_irq,
 	.bulk_alignment = MORSE_DEFAULT_BULK_ALIGNMENT,
+	.support_auto_recovery = false,
 };
 
 static int morse_detect_endpoints(struct morse *mors, const struct usb_interface *intf)
@@ -823,13 +829,6 @@ static int morse_usb_probe(struct usb_interface *interface, const struct usb_dev
 		return -ENOMEM;
 	}
 
-	ret = morse_sysfs_init(mors);
-	if (ret) {
-		dev_err(&interface->dev, "morse_sysfs_init failed: %d\n", ret);
-		goto err_ep;
-	}
-	sysfs_init = true;
-
 	morse_hw_headless_init(mors);
 
 	mors->bus_ops = &morse_usb_ops;
@@ -856,7 +855,7 @@ static int morse_usb_probe(struct usb_interface *interface, const struct usb_dev
 	ret = morse_chip_cfg_set_and_validate(mors, mors_chip_series);
 	if (ret < 0) {
 		MORSE_USB_ERR(mors, "morse_chip_cfg_set_and_validate failed: %d\n", ret);
-		goto err_ep;
+		goto err_urbs;
 	}
 	MORSE_USB_INFO(mors, "Morse Micro USB device found, chip ID=0x%04x\n", mors->chip_id);
 
@@ -870,8 +869,20 @@ static int morse_usb_probe(struct usb_interface *interface, const struct usb_dev
 	mors->board_serial = serial;
 	MORSE_USB_INFO(mors, "Board serial: %s", mors->board_serial);
 
+	ret = morse_sysfs_init(mors);
+	if (ret) {
+		dev_err(&interface->dev, "morse_sysfs_init failed: %d\n", ret);
+		goto err_urbs;
+	}
+	sysfs_init = true;
+
 	mutex_lock(&mors->lock);
+	if (is_fno_mode()) {
+		ret = morse_fno_firmware_sync(mors, false);
+		attach = true;
+	} else {
 		ret = morse_firmware_prepare(mors, reset_hw, morse_hw_should_reattach());
+	}
 	if (!ret || ret == -EALREADY)
 		morse_hw_set_state(mors, MORSE_HW_STATE_ON);
 	mutex_unlock(&mors->lock);
@@ -879,14 +890,14 @@ static int morse_usb_probe(struct usb_interface *interface, const struct usb_dev
 	if (ret == -EALREADY)
 		attach = true;
 	else if (ret)
-		goto err_ep;
+		goto err_urbs;
 	if (!morse_test_mode_enabled(test_mode)) {
 		mors->chip_wq = create_singlethread_workqueue("MorseChipIfWorkQ");
 		if (!mors->chip_wq) {
 			MORSE_USB_ERR(mors,
 				      "create_singlethread_workqueue(MorseChipIfWorkQ) failed\n");
 			ret = -ENOMEM;
-			goto err_ep;
+			goto err_urbs;
 		}
 
 		mors->net_wq = create_singlethread_workqueue("MorseNetWorkQ");
@@ -913,7 +924,7 @@ static int morse_usb_probe(struct usb_interface *interface, const struct usb_dev
 		ret = morse_ps_init(mors);
 		if (ret) {
 			MORSE_USB_ERR(mors, "morse_ps_init failed: %d\n", ret);
-			goto err_ps;
+			goto err_host_table;
 		}
 
 		INIT_WORK(&mors->usb_irq_work, morse_usb_irq_work);
@@ -960,7 +971,8 @@ static int morse_usb_probe(struct usb_interface *interface, const struct usb_dev
 		goto err_uaccess;
 	}
 
-	if (uaccess_device_register(mors, morse_usb_uaccess, &musb->udev->dev)) {
+	ret = uaccess_device_register(mors, morse_usb_uaccess, &musb->udev->dev);
+	if (ret) {
 		MORSE_USB_ERR(mors, "uaccess_device_init() failed.\n");
 		goto err_uaccess;
 	}
@@ -981,6 +993,11 @@ static int morse_usb_probe(struct usb_interface *interface, const struct usb_dev
 #ifdef CONFIG_MORSE_ENABLE_TEST_MODES
 usb_test_fin:
 #endif
+	/* Probe has succeeded - enable watchdog and bus auto recovery */
+	if (health_check_init_done)
+		morse_watchdog_arm(mors);
+	morse_bus_set_auto_recovery(mors, true);
+
 	return 0;
 
 #ifdef CONFIG_MORSE_USER_ACCESS
@@ -993,11 +1010,12 @@ err_uaccess:
 		morse_mac_unregister(mors);
 #endif
 err_mac:
-	if (!morse_test_mode_enabled(test_mode))
+	if (health_check_init_done)
+		morse_watchdog_health_check_finish(mors);
+	if (!morse_test_mode_enabled(test_mode)) {
 		morse_usb_int_stop(mors);
-err_ps:
-	if (!morse_test_mode_enabled(test_mode))
 		morse_ps_finish(mors);
+	}
 err_host_table:
 	if (!morse_test_mode_enabled(test_mode))
 		mors->cfg->ops->finish(mors);
@@ -1011,12 +1029,9 @@ err_net_wq:
 		flush_workqueue(mors->chip_wq);
 		destroy_workqueue(mors->chip_wq);
 	}
-err_ep:
-	if (health_check_init_done)
-		morse_watchdog_health_check_finish(mors);
+err_urbs:
 	if (sysfs_init)
 		morse_sysfs_finish(mors);
-	morse_mac_destroy(mors);
 
 	if (attach_failed) {
 		pr_err("%s: Reattach failed - resetting chip\n", __func__);
@@ -1024,6 +1039,12 @@ err_ep:
 		morse_usb_ndr_reset(mors);
 		morse_usb_release_bus(mors);
 	}
+
+	morse_urb_cleanup(mors);
+err_ep:
+	usb_put_intf(musb->interface);
+	usb_put_dev(musb->udev);
+	morse_mac_destroy(mors);
 
 	pr_err("%s: probe failed (ret:%d)\n", __func__, ret);
 	return ret;
@@ -1146,6 +1167,12 @@ static void morse_usb_disconnect(struct usb_interface *interface)
 	bool detach_hw = morse_hw_can_detach(mors);
 	int ret;
 
+	/* Disarm watchdog and disable bus auto recovery so they do not
+	 * schedule driver restart work on driver removal.
+	 */
+	morse_watchdog_disarm(mors);
+	morse_bus_set_auto_recovery(mors, false);
+
 	if (udev->state == USB_STATE_NOTATTACHED) {
 		clear_bit(MORSE_USB_FLAG_ATTACHED, &musb->flags);
 		mutex_lock(&mors->lock);
@@ -1207,6 +1234,7 @@ static void morse_usb_disconnect(struct usb_interface *interface)
 	usb_autopm_put_interface(interface);
 	usb_set_intfdata(interface, NULL);
 	dev_info(&interface->dev, "USB Morse #%d now disconnected", minor);
+	usb_put_intf(interface);
 	usb_put_dev(udev);
 }
 

@@ -358,7 +358,9 @@ int morse_mesh_init(struct morse_vif *mors_vif, bool in_reconfig);
  *
  * @mors: global morse structure
  * @mors_vif: Morse VIF
+ * @mors_vif_conf: Persistent config of the VIF
  */
-void morse_mesh_reconfig(struct morse *mors, struct morse_vif *mors_vif);
+void morse_mesh_reconfig(struct morse *mors, struct morse_vif *mors_vif,
+			 const struct morse_persistent_vif_configs *mors_vif_conf);
 
 #endif /* _MORSE_MESH_H_ */

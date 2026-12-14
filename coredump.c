@@ -351,8 +351,8 @@ static void add_coredump_meta(const struct morse *mors, struct list_head *notes)
 	meta_append_u32(notes, "morse.fw-flags", &mors->firmware_flags);
 	if (mors->coredump.fw_binary_str)
 		meta_append_str(notes, "morse.fw-binary", mors->coredump.fw_binary_str);
-	if (mors->coredump.fw_ver_str)
-		meta_append_str(notes, "morse.fw-version", mors->coredump.fw_ver_str);
+	if (mors->fw_version[0])
+		meta_append_str(notes, "morse.fw-version", mors->fw_version);
 	meta_append_str(notes, "morse.bcf-serial", mors->board_serial);
 	meta_append_str(notes, "morse.kernel-version", init_utsname()->release);
 	meta_append_str(notes, "morse.country", mors->country);
@@ -665,23 +665,9 @@ void morse_coredump_set_fw_binary_str(struct morse *mors, const char *str)
 	mutex_unlock(&mors->coredump.lock);
 }
 
-void morse_coredump_set_fw_version_str(struct morse *mors, const char *str)
-{
-	mutex_lock(&mors->coredump.lock);
-
-	kfree(mors->coredump.fw_ver_str);
-	mors->coredump.fw_ver_str = NULL;
-
-	if (str)
-		mors->coredump.fw_ver_str = kstrdup_const(str, GFP_KERNEL);
-
-	mutex_unlock(&mors->coredump.lock);
-}
-
 void morse_coredump_destroy(struct morse *mors)
 {
 	morse_coredump_remove_crash_info_locations(mors);
 	morse_coredump_set_fw_binary_str(mors, NULL);
-	morse_coredump_set_fw_version_str(mors, NULL);
 	coredump_clear_stop_info(mors);
 }

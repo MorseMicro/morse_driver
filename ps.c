@@ -274,12 +274,10 @@ static int morse_ps_evaluate(struct morse_ps *mps)
 	bool eval_later = false;
 	unsigned long flags_on_entry = READ_ONCE(mors->chip_if->event_flags);
 
-	flags_on_entry &= ~BIT(MORSE_DATA_TRAFFIC_PAUSE_PEND);
-
 	needs_wake = (mps->wakers > 0);
 	needs_wake |= (morse_ps_is_interface_enabled_nolock(mors) == false);
 	needs_wake |= (flags_on_entry > 0);
-	needs_wake |= (mors->cfg->ops->skbq_get_tx_buffered_count(mors) > 0);
+	needs_wake |= (morse_chip_if_skbs_awaiting_enqueue(mors) > 0);
 
 	if (!needs_wake &&
 	    mps->dynamic_ps_en &&

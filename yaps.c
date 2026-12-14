@@ -46,42 +46,6 @@
 static struct morse_yaps_pkt to_chip_pkts[MAX_PKTS_PER_TX_TXN];
 static struct morse_yaps_pkt from_chip_pkts[MAX_PKTS_PER_RX_TXN];
 
-/* Mappings between sk_buff, skbq and yaps */
-static struct morse_skbq *skbq_yaps_tc_q_from_aci(struct morse *mors, int aci)
-{
-	struct morse_yaps *yaps = mors->chip_if->yaps;
-
-	if (aci >= ARRAY_SIZE(yaps->data_tx_qs))
-		return NULL;
-	return &yaps->data_tx_qs[aci];
-}
-
-static void skbq_yaps_get_tx_qs(struct morse *mors, struct morse_skbq **qs, int *num_qs)
-{
-	*qs = mors->chip_if->yaps->data_tx_qs;
-	*num_qs = YAPS_TX_SKBQ_MAX;
-}
-
-static struct morse_skbq *skbq_yaps_bcn_q(struct morse *mors)
-{
-	return &mors->chip_if->yaps->beacon_q;
-}
-
-static struct morse_skbq *skbq_yaps_mgmt_q(struct morse *mors)
-{
-	return &mors->chip_if->yaps->mgmt_q;
-}
-
-static struct morse_skbq *skbq_yaps_cmd_q(struct morse *mors)
-{
-	return &mors->chip_if->yaps->cmd_q;
-}
-
-static struct morse_skbq *skbq_yaps_rx_data_q(struct morse *mors)
-{
-	return &mors->chip_if->yaps->data_rx_q;
-}
-
 static int yaps_irq_handler(struct morse *mors, u32 status)
 {
 	if (test_bit(MORSE_INT_YAPS_FC_PKT_WAITING_IRQN, (unsigned long *)&status))
@@ -116,57 +80,20 @@ static int morse_hw_restarted(struct morse *mors)
 		err = ret;
 	}
 
+	ret = morse_hw_enable_traffic_control_interrupts(mors, true);
+	if (ret) {
+		MORSE_ERR(mors, "%s: morse_hw_enable_traffic_control_interrupts failed: %d\n",
+			__func__, ret);
+		err = ret;
+	}
+
 	return err;
-}
-
-/**
- * Flush data in tx queues
- *
- * @yaps: Pointer to yaps struct
- */
-static void morse_yaps_flush_tx_data(struct morse *mors)
-{
-	int i;
-	struct morse_yaps *yaps = mors->chip_if->yaps;
-
-	if ((yaps->flags & MORSE_CHIP_IF_FLAGS_DIR_TO_CHIP) &&
-	    (yaps->flags & (MORSE_CHIP_IF_FLAGS_DATA | MORSE_CHIP_IF_FLAGS_BEACON))) {
-		morse_skbq_tx_flush(&yaps->beacon_q);
-		morse_skbq_tx_flush(&yaps->mgmt_q);
-		for (i = 0; i < ARRAY_SIZE(yaps->data_tx_qs); i++)
-			morse_skbq_tx_flush(&yaps->data_tx_qs[i]);
-	}
-}
-
-/**
- * Flush commands in cmd queues
- *
- * @yaps: Pointer to yaps struct
- */
-static void morse_yaps_flush_cmds(struct morse *mors)
-{
-	struct morse_yaps *yaps = mors->chip_if->yaps;
-
-	if (yaps->flags & MORSE_CHIP_IF_FLAGS_COMMAND) {
-		morse_skbq_finish(&yaps->cmd_q);
-		morse_skbq_finish(&yaps->cmd_resp_q);
-	}
 }
 
 const struct chip_if_ops morse_yaps_ops = {
 	.init = morse_yaps_hw_init,
 	.hw_restarted = morse_hw_restarted,
-	.flush_tx_data = morse_yaps_flush_tx_data,
-	.flush_cmds = morse_yaps_flush_cmds,
-	.skbq_get_tx_status_pending_count = morse_yaps_get_tx_status_pending_count,
-	.skbq_get_tx_buffered_count = morse_yaps_get_tx_buffered_count,
 	.finish = morse_yaps_hw_finish,
-	.skbq_get_tx_qs = skbq_yaps_get_tx_qs,
-	.skbq_bcn_tc_q = skbq_yaps_bcn_q,
-	.skbq_mgmt_tc_q = skbq_yaps_mgmt_q,
-	.skbq_cmd_tc_q = skbq_yaps_cmd_q,
-	.skbq_rx_data_q = skbq_yaps_rx_data_q,
-	.skbq_tc_q_from_aci = skbq_yaps_tc_q_from_aci,
 	.chip_if_handle_irq = yaps_irq_handler
 };
 
@@ -222,10 +149,12 @@ static int morse_yaps_read_pkt(struct morse_yaps *yaps, struct sk_buff *skb)
 	case MORSE_SKB_CHAN_MGMT:
 	case MORSE_SKB_CHAN_WIPHY:
 	case MORSE_SKB_CHAN_LOOPBACK:
-		mq = &yaps->data_rx_q;
+		mq = morse_chip_if_rx_data_q(mors);
 		break;
+	/* MMAGIC replaces host commands in FNO mode */
+	case MORSE_SKB_CHAN_MMAGIC:
 	case MORSE_SKB_CHAN_COMMAND:
-		mq = &yaps->cmd_resp_q;
+		mq = morse_chip_if_rx_cmd_q(mors);
 		break;
 	default:
 		MORSE_YAPS_ERR(mors, "channel value error [%d]\n", hdr->channel);
@@ -301,10 +230,10 @@ static int morse_yaps_tx(struct morse_yaps *yaps, struct morse_skbq *mq)
 	__skb_queue_head_init(&skbq_sent);
 	__skb_queue_head_init(&skbq_failed);
 
-	if (mq == &yaps->cmd_q)
+	if (mq == morse_chip_if_cmd_q(mors))
 		/* Purge timed-out commands (this should not happen) */
 		morse_skbq_purge(mq, &mq->pending);
-	else if (mq == &yaps->mgmt_q && mq->skbq.qlen > 0)
+	else if (mq == morse_chip_if_mgmt_q(mors) && mq->skbq.qlen > 0)
 		/* Purge old mgmt frames that have not been sent due to congestion */
 		morse_skbq_purge_aged(mors, mq);
 
@@ -319,6 +248,8 @@ static int morse_yaps_tx(struct morse_yaps *yaps, struct morse_skbq *mq)
 		hdr = (struct morse_buff_skb_header *)pfirst->data;
 		switch (hdr->channel) {
 		case MORSE_SKB_CHAN_COMMAND:
+		/* MMAGIC replaces host commands in FNO mode */
+		case MORSE_SKB_CHAN_MMAGIC:
 			tc_queue = MORSE_YAPS_CMD_Q;
 			break;
 		case MORSE_SKB_CHAN_BEACON:
@@ -374,7 +305,7 @@ static int morse_yaps_tx(struct morse_yaps *yaps, struct morse_skbq *mq)
 		mors->debug.page_stats.write_fail += skbq_failed.qlen;
 		if (skbq_failed.qlen > 0) {
 			MORSE_YAPS_WARN(mors, "cant requeue failed pkts, skbq full, purging\n");
-			__skb_queue_purge(&skbq_failed);
+			morse_skbq_purge_unqueued(mors, &skbq_failed);
 		}
 	}
 
@@ -391,8 +322,8 @@ static bool morse_yaps_tx_data_handler(struct morse_yaps *yaps)
 	u32 count = 0;
 	struct morse *mors = yaps->mors;
 
-	for (aci = MORSE_ACI_VO; aci >= 0; aci--) {
-		struct morse_skbq *data_q = skbq_yaps_tc_q_from_aci(mors, aci);
+	for (aci = IEEE80211_AC_VO; aci < IEEE80211_NUM_ACS; aci++) {
+		struct morse_skbq *data_q = morse_chip_if_data_q(mors, aci);
 
 		if (!morse_is_data_tx_allowed(mors))
 			break;
@@ -402,19 +333,13 @@ static bool morse_yaps_tx_data_handler(struct morse_yaps *yaps)
 
 		if (yaps->chip_queue_full.is_full)
 			break;
-
-		if (aci == MORSE_ACI_BE)
-			break;
 	}
 
 	/* Data has potentially been transmitted from the data SKBQs.
 	 * If the mac80211 TX data Qs were previously stopped,
 	 * now would be a good time to check if they can be started again.
 	 */
-	morse_skbq_may_wake_tx_queues(mors);
-	if (mors->custom_configs.enable_airtime_fairness &&
-	    !test_bit(MORSE_STATE_FLAG_DATA_QS_STOPPED, &mors->state_flags))
-		tasklet_schedule(&mors->tasklet_txq);
+	morse_chip_if_may_wake_tx_queues(mors);
 
 	return (count > 0) && morse_is_data_tx_allowed(mors);
 }
@@ -422,7 +347,7 @@ static bool morse_yaps_tx_data_handler(struct morse_yaps *yaps)
 /* Returns true if there are commands waiting to be sent */
 static bool morse_yaps_tx_cmd_handler(struct morse_yaps *yaps)
 {
-	struct morse_skbq *cmd_q = &yaps->cmd_q;
+	struct morse_skbq *cmd_q = morse_chip_if_cmd_q(yaps->mors);
 
 	morse_yaps_tx(yaps, cmd_q);
 
@@ -431,7 +356,7 @@ static bool morse_yaps_tx_cmd_handler(struct morse_yaps *yaps)
 
 static bool morse_yaps_tx_beacon_handler(struct morse_yaps *yaps)
 {
-	struct morse_skbq *beacon_q = &yaps->beacon_q;
+	struct morse_skbq *beacon_q = morse_chip_if_beacon_q(yaps->mors);
 
 	morse_yaps_tx(yaps, beacon_q);
 
@@ -440,7 +365,7 @@ static bool morse_yaps_tx_beacon_handler(struct morse_yaps *yaps)
 
 static bool morse_yaps_tx_mgmt_handler(struct morse_yaps *yaps)
 {
-	struct morse_skbq *mgmt_q = &yaps->mgmt_q;
+	struct morse_skbq *mgmt_q = morse_chip_if_mgmt_q(yaps->mors);
 
 	morse_yaps_tx(yaps, mgmt_q);
 
@@ -477,44 +402,6 @@ exit:
 		return false;
 }
 
-void morse_yaps_stale_tx_work(struct work_struct *work)
-{
-	int i;
-	int flushed = 0;
-	struct morse *mors = container_of(work, struct morse, tx_stale_work);
-	struct morse_yaps *yaps;
-
-	if (!mors->chip_if || !mors->chip_if->yaps || !mors->stale_status.enabled)
-		return;
-
-	yaps = mors->chip_if->yaps;
-	flushed += morse_skbq_check_for_stale_tx(mors, &yaps->beacon_q);
-	flushed += morse_skbq_check_for_stale_tx(mors, &yaps->mgmt_q);
-
-	for (i = 0; i < ARRAY_SIZE(yaps->data_tx_qs); i++)
-		flushed += morse_skbq_check_for_stale_tx(mors, &yaps->data_tx_qs[i]);
-
-	if (flushed) {
-		MORSE_YAPS_DBG(mors, "%s: Flushed %d stale TX SKBs\n", __func__, flushed);
-
-		if (morse_yaps_get_tx_buffered_count(mors) == 0) {
-			/* Evaluate ps to check if it was gated on a stale tx status */
-			morse_ps_queue_eval(mors);
-		}
-	}
-
-	/* Re-arm if frames still pending - the timer was not re-armed by tx_complete because it
-	 * was already running when those frames arrived, so we must schedule the next check here.
-	 */
-	if (mors->cfg->ops->skbq_get_tx_status_pending_count(mors) > 0) {
-		spin_lock_bh(&mors->stale_status.lock);
-		if (mors->stale_status.enabled)
-			mod_timer(&mors->stale_status.timer,
-				  jiffies + msecs_to_jiffies(morse_skbq_tx_status_lifetime_ms()));
-		spin_unlock_bh(&mors->stale_status.lock);
-	}
-}
-
 void morse_yaps_work(struct work_struct *work)
 {
 	struct morse *mors = container_of(work,
@@ -538,7 +425,6 @@ void morse_yaps_work(struct work_struct *work)
 	/* Ensure chip is awake while communicating with it */
 	morse_ps_wakers_inc(mors);
 	morse_ps_force_eval(mors);
-	morse_claim_bus(mors);
 
 	if (yaps->ops->update_status(yaps))
 		goto exit;
@@ -548,12 +434,13 @@ void morse_yaps_work(struct work_struct *work)
 	 * Check if all pages were removed, set event flags if not.
 	 */
 	if (test_and_clear_bit(MORSE_RX_PEND, flags)) {
-		int buffered = yaps->data_rx_q.skbq.qlen;
+		struct morse_skbq *rx_data_q = morse_chip_if_rx_data_q(mors);
+		int buffered = rx_data_q->skbq.qlen;
 
 		if (morse_yaps_rx_handler(yaps))
 			set_bit(MORSE_RX_PEND, flags);
 
-		if (yaps->data_rx_q.skbq.qlen > buffered)
+		if (rx_data_q->skbq.qlen > buffered)
 			ps_bus_timeout_ms = max(ps_bus_timeout_ms,
 						mors_ps_get_net_timeout_ms(mors));
 	}
@@ -575,24 +462,6 @@ void morse_yaps_work(struct work_struct *work)
 		ps_bus_timeout_ms = max(ps_bus_timeout_ms, mors_ps_get_net_timeout_ms(mors));
 		if (morse_yaps_tx_mgmt_handler(yaps))
 			set_bit(MORSE_TX_MGMT_PEND, flags);
-	}
-
-	/* Pause TX data Qs */
-	if (test_and_clear_bit(MORSE_DATA_TRAFFIC_PAUSE_PEND, flags)) {
-		if (test_and_clear_bit(MORSE_DATA_TRAFFIC_RESUME_PEND, flags))
-			MORSE_ERR_RATELIMITED(mors,
-					      "Latency to handle twt traffic pause is too great\n");
-
-		morse_skbq_data_traffic_pause(mors);
-	}
-
-	/* Resume TX data Qs  */
-	if (test_and_clear_bit(MORSE_DATA_TRAFFIC_RESUME_PEND, flags)) {
-		if (test_bit(MORSE_DATA_TRAFFIC_PAUSE_PEND, flags))
-			MORSE_ERR_RATELIMITED(mors,
-					      "Latency to handle twt traffic resume is too great\n");
-
-		morse_skbq_data_traffic_resume(mors);
 	}
 
 	/* Handle chip queue status */
@@ -619,8 +488,11 @@ void morse_yaps_work(struct work_struct *work)
 		}
 	}
 
-	if (test_and_clear_bit(MORSE_UPDATE_HW_CLOCK_REFERENCE, flags))
+	if (test_and_clear_bit(MORSE_UPDATE_HW_CLOCK_REFERENCE, flags)) {
+		morse_claim_bus(mors);
 		morse_hw_clock_update(mors);
+		morse_release_bus(mors);
+	}
 
 check_requeue:
 	if (ps_bus_timeout_ms)
@@ -646,50 +518,8 @@ check_requeue:
 		goto exit;
 	}
 exit:
-	morse_release_bus(mors);
 	morse_ps_wakers_dec(mors);
 	morse_ps_force_eval(mors);
-}
-
-int morse_yaps_get_tx_status_pending_count(struct morse *mors)
-{
-	int i = 0;
-	int count = 0;
-	struct morse_yaps *yaps;
-
-	if (!mors->chip_if || !mors->chip_if->yaps)
-		return 0;
-
-	yaps = mors->chip_if->yaps;
-	count += yaps->beacon_q.pending.qlen;
-	count += yaps->mgmt_q.pending.qlen;
-	count += yaps->cmd_q.pending.qlen;
-
-	for (i = 0; i < ARRAY_SIZE(yaps->data_tx_qs); i++)
-		count += yaps->data_tx_qs[i].pending.qlen;
-
-	return count;
-}
-
-int morse_yaps_get_tx_buffered_count(struct morse *mors)
-{
-	int i = 0;
-	int count = 0;
-	struct morse_yaps *yaps;
-
-	if (!mors->chip_if || !mors->chip_if->yaps)
-		return 0;
-
-	yaps = mors->chip_if->yaps;
-	count += yaps->beacon_q.skbq.qlen + yaps->beacon_q.pending.qlen;
-	count += yaps->mgmt_q.skbq.qlen + yaps->mgmt_q.pending.qlen;
-	count += yaps->cmd_q.skbq.qlen + yaps->cmd_q.pending.qlen;
-
-	for (i = 0; i < ARRAY_SIZE(yaps->data_tx_qs); i++)
-		count += morse_skbq_count_tx_ready(&yaps->data_tx_qs[i]) +
-		    yaps->data_tx_qs[i].pending.qlen;
-
-	return count;
 }
 
 #if KERNEL_VERSION(4, 15, 0) > LINUX_VERSION_CODE
@@ -730,34 +560,10 @@ static int morse_tx_chip_full_timer_finish(struct morse_yaps *yaps)
 	return 0;
 }
 
-int morse_yaps_init(struct morse *mors, struct morse_yaps *yaps, u8 flags)
+int morse_yaps_init(struct morse *mors, struct morse_yaps *yaps)
 {
-	int i;
-
 	yaps->mors = mors;
-	yaps->flags = flags;
 	mors->chip_if->active_chip_if = MORSE_CHIP_IF_YAPS;
-
-	if (yaps->flags & MORSE_CHIP_IF_FLAGS_DATA) {
-		/* YAPS is bi-directional */
-		morse_skbq_init(mors, &yaps->data_rx_q,
-				MORSE_CHIP_IF_FLAGS_DATA | MORSE_CHIP_IF_FLAGS_DIR_TO_HOST);
-		morse_skbq_init(mors, &yaps->beacon_q,
-				MORSE_CHIP_IF_FLAGS_DATA | MORSE_CHIP_IF_FLAGS_DIR_TO_HOST);
-		morse_skbq_init(mors, &yaps->mgmt_q,
-				MORSE_CHIP_IF_FLAGS_DATA | MORSE_CHIP_IF_FLAGS_DIR_TO_HOST);
-		for (i = 0; i < ARRAY_SIZE(yaps->data_tx_qs); i++)
-			morse_skbq_init(mors, &yaps->data_tx_qs[i],
-					MORSE_CHIP_IF_FLAGS_DATA | MORSE_CHIP_IF_FLAGS_DIR_TO_CHIP);
-	}
-
-	if (yaps->flags & MORSE_CHIP_IF_FLAGS_COMMAND) {
-		/* YAPS is bi-directional */
-		morse_skbq_init(mors, &yaps->cmd_q,
-				MORSE_CHIP_IF_FLAGS_COMMAND | MORSE_CHIP_IF_FLAGS_DIR_TO_CHIP);
-		morse_skbq_init(mors, &yaps->cmd_resp_q,
-				MORSE_CHIP_IF_FLAGS_COMMAND | MORSE_CHIP_IF_FLAGS_DIR_TO_HOST);
-	}
 
 	morse_tx_chip_full_timer_init(yaps);
 
@@ -766,38 +572,13 @@ int morse_yaps_init(struct morse *mors, struct morse_yaps *yaps, u8 flags)
 
 void morse_yaps_finish(struct morse_yaps *yaps)
 {
-	int i;
-
 	yaps->finish = true;
-
-	if (yaps->flags & MORSE_CHIP_IF_FLAGS_DATA) {
-		morse_skbq_finish(&yaps->data_rx_q);
-		morse_skbq_finish(&yaps->beacon_q);
-		morse_skbq_finish(&yaps->mgmt_q);
-		for (i = 0; i < ARRAY_SIZE(yaps->data_tx_qs); i++)
-			morse_skbq_finish(&yaps->data_tx_qs[i]);
-	}
-
-	if (yaps->flags & MORSE_CHIP_IF_FLAGS_COMMAND) {
-		morse_skbq_finish(&yaps->cmd_q);
-		morse_skbq_finish(&yaps->cmd_resp_q);
-	}
 
 	morse_tx_chip_full_timer_finish(yaps);
 }
 
 void morse_yaps_show(struct morse_yaps *yaps, struct seq_file *file)
 {
-	int i;
-
-	for (i = 0; i < ARRAY_SIZE(yaps->data_tx_qs); i++)
-		morse_skbq_show(&yaps->data_tx_qs[i], file);
-	morse_skbq_show(&yaps->beacon_q, file);
-	morse_skbq_show(&yaps->mgmt_q, file);
-	morse_skbq_show(&yaps->data_rx_q, file);
-	morse_skbq_show(&yaps->cmd_q, file);
-	morse_skbq_show(&yaps->cmd_resp_q, file);
-
 	yaps->ops->show(yaps, file);
 }
 
@@ -807,8 +588,8 @@ int morse_yaps_benchmark(struct morse *mors, struct seq_file *file)
 	const int pkt_len = BENCHMARK_PKT_LEN + sizeof(struct morse_buff_skb_header);
 	struct sk_buff *skb;
 	struct morse_yaps *yaps = mors->chip_if->yaps;
-	struct morse_skb_tx_info tx_info = { 0 };
-	struct morse_skbq *mq = skbq_yaps_tc_q_from_aci(mors, MORSE_ACI_VO);
+	union morse_skb_hdr_info skb_hdr_info = { 0 };
+	struct morse_skbq *mq = morse_chip_if_data_q(mors, IEEE80211_AC_VO);
 	unsigned long start_time, end_time, max_time;
 	unsigned long time_taken_sec, time_taken_msec;
 	char *body = kmalloc(BENCHMARK_PKT_LEN, GFP_KERNEL);
@@ -837,7 +618,7 @@ int morse_yaps_benchmark(struct morse *mors, struct seq_file *file)
 		while (morse_skbq_space(mq) < (2 * pkt_len) && time_before(jiffies, max_time))
 			usleep_range(5000, 6000);
 
-		rc = morse_skbq_skb_tx(mq, &skb, &tx_info, MORSE_SKB_CHAN_LOOPBACK);
+		rc = morse_skbq_skb_tx(mq, &skb, &skb_hdr_info, MORSE_SKB_CHAN_LOOPBACK);
 	}
 
 	end_time = jiffies;

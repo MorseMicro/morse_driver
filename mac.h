@@ -83,6 +83,7 @@ void morse_mac_fill_tx_info(struct morse *mors, struct morse_skb_tx_info *tx_inf
 
 bool is_fullmac_mode(void);
 bool is_thin_lmac_mode(void);
+bool is_fno_mode(void);
 bool is_virtual_sta_test_mode(void);
 bool is_sw_crypto_mode(void);
 bool is_log_modparams_on_boot_enabled(void);
@@ -124,6 +125,10 @@ struct ieee80211_vif *morse_get_mesh_vif(struct morse *mors);
 /* Return the pointer to persistent VIF config if found for the adress else NULL */
 struct morse_persistent_vif_configs *morse_get_vif_conf_from_addr(struct morse *mors,
 		const uint8_t *addr);
+
+/* Return the persistent VIF config for the address, claiming a free one if needed, else NULL */
+struct morse_persistent_vif_configs *morse_mac_claim_vif_conf_slot(struct morse *mors,
+		const u8 *addr, enum nl80211_iftype type);
 
 /* Return iface name for the valid vif */
 char *morse_vif_name(struct ieee80211_vif *vif);
@@ -394,9 +399,6 @@ uint morse_mac_get_max_rate(void);
 int morse_mac_send_vendor_wake_action_frame(struct morse *mors, const u8 *dest_addr,
 					    const u8 *payload, int payload_len);
 
-int morse_mac_traffic_control(struct morse *mors, int interface_id,
-			      bool pause_data_traffic, int sources);
-
 int morse_cqm_rssi_notify_event(struct morse *mors, struct ieee80211_vif *vif,
 		struct morse_cmd_evt_cqm_rssi_notify *cqm_notify);
 
@@ -431,8 +433,6 @@ void morse_mac_process_ecsa_ie(struct morse *mors, struct ieee80211_vif *vif, st
  * Return: None.
  */
 void morse_mac_ecsa_beacon_tx_done(struct morse *mors, struct sk_buff *skb);
-
-s32 morse_mac_set_txpower(struct morse *mors, s32 power);
 
 /**
  * morse_mac_get_ie_pos() - Parse 802.11n and S1G skb data header and tail positions

@@ -19,11 +19,6 @@
 #define YAPS_DEFAULT_READ_SIZE_BYTES	512
 #define YAPS_METADATA_PAGE_COUNT	1
 
-/* SW-10556 WAR: Sometimes phandle page addresses get corrupted when the number of
- * pages avalailable is exactly the same as the number of pages required.
- */
-#define YAPS_PHANDLE_CORRUPTION_WAR_EXTRA_PAGE	1
-
 #define YAPS_PAGE_SIZE	256
 #define SDIO_BLOCKSIZE	512
 
@@ -230,8 +225,7 @@ static unsigned int morse_yaps_pages_required(struct morse_yaps *yaps,
 	/* Always account for the first metadata page */
 	return MORSE_INT_CEIL(size_bytes + yaps->aux_data->reserved_yaps_page_size,
 				 YAPS_PAGE_SIZE) +
-				 YAPS_METADATA_PAGE_COUNT +
-				 YAPS_PHANDLE_CORRUPTION_WAR_EXTRA_PAGE;
+				 YAPS_METADATA_PAGE_COUNT;
 }
 
 /* Checks if a single pkt will fit in the chip using the pool/alloc holding
@@ -336,8 +330,10 @@ static int morse_yaps_hw_write_pkts(struct morse_yaps *yaps,
 
 		/* Send when we have reached window size, don't split pkt over boundary */
 		if ((batch_txn_len + tx_len) > YAPS_HW_WINDOW_SIZE_BYTES) {
+			morse_claim_bus(yaps->mors);
 			ret = morse_dm_write(yaps->mors, yaps->aux_data->yds_addr,
 					     to_chip_buffer_aligned, batch_txn_len);
+			morse_release_bus(yaps->mors);
 
 			batch_txn_len = 0;
 			if (ret)
@@ -376,8 +372,10 @@ static int morse_yaps_hw_write_pkts(struct morse_yaps *yaps,
 
 exit:
 	if (batch_txn_len > 0) {
+		morse_claim_bus(yaps->mors);
 		ret = morse_dm_write(yaps->mors, yaps->aux_data->yds_addr,
 				     to_chip_buffer_aligned, batch_txn_len);
+		morse_release_bus(yaps->mors);
 		*num_pkts_sent += pkts_pending;
 	}
 
@@ -459,8 +457,10 @@ static int morse_yaps_hw_read_pkts(struct morse_yaps *yaps,
 	}
 
 	/* Read all available packets to the buffer */
+	morse_claim_bus(yaps->mors);
 	ret = morse_dm_read(yaps->mors, yaps->aux_data->ysl_addr,
 			    from_chip_buffer_aligned, bytes_remaining);
+	morse_release_bus(yaps->mors);
 
 	if (ret)
 		goto exit;
@@ -518,10 +518,12 @@ static int morse_yaps_hw_read_pkts(struct morse_yaps *yaps,
 			memcpy(pkts[i].skb->data, read_ptr, bytes_remaining);
 			read_ptr = from_chip_buffer_aligned;
 
+			morse_claim_bus(yaps->mors);
 			ret = morse_dm_read(yaps->mors,
 					    /* Offset by 4 to avoid retry logic */
 					    yaps->aux_data->ysl_addr + 4,
 					    read_ptr, read_overhang_len);
+			morse_release_bus(yaps->mors);
 
 			if (ret)
 				goto exit;
@@ -565,8 +567,10 @@ static int morse_yaps_hw_update_status(struct morse_yaps *yaps)
 			ret = -ETIMEDOUT;
 			break;
 		}
+		morse_claim_bus(yaps->mors);
 		ret = morse_dm_read(yaps->mors, yaps->aux_data->status_regs_addr,
 				    (u8 *)status_regs, sizeof(*status_regs));
+		morse_release_bus(yaps->mors);
 
 		/* This loop is locking up the apps core on USB FPGA.
 		 * Add a delay to allow it to process other tasks.
@@ -650,7 +654,6 @@ static void morse_yaps_hw_show(struct morse_yaps *yaps, struct seq_file *file)
 {
 	struct morse_yaps_status_registers *status_regs = &yaps->aux_data->status_regs;
 
-	seq_printf(file, "flags:0x%01x\n", yaps->flags);
 	seq_printf(file, "YDS addr: %x\n", yaps->aux_data->yds_addr);
 	seq_printf(file, "YSL addr: %x\n", yaps->aux_data->ysl_addr);
 	seq_printf(file, "Status addr: %x\n", yaps->aux_data->status_regs_addr);
@@ -686,7 +689,6 @@ const struct morse_yaps_ops morse_yaps_hw_ops = {
 int morse_yaps_hw_init(struct morse *mors)
 {
 	int ret = 0;
-	int flags;
 	struct morse_yaps *yaps = NULL;
 	int aux_data_len = sizeof(struct morse_yaps_hw_aux_data);
 	int alignment = mors->bus_ops->bulk_alignment;
@@ -698,6 +700,8 @@ int morse_yaps_hw_init(struct morse *mors)
 		ret = -ENOMEM;
 		goto err_exit;
 	}
+
+	morse_chip_if_skbqs_init(mors);
 
 	mors->chip_if->yaps = kzalloc(sizeof(*mors->chip_if->yaps), GFP_KERNEL);
 	if (!mors->chip_if->yaps) {
@@ -733,13 +737,7 @@ int morse_yaps_hw_init(struct morse *mors)
 
 	yaps->ops = &morse_yaps_hw_ops;
 
-	/* This is mostly for compatibility with pageset API.
-	 * We just have one YAPS instance that does everything.
-	 */
-	flags = MORSE_CHIP_IF_FLAGS_DATA | MORSE_CHIP_IF_FLAGS_COMMAND |
-	    MORSE_CHIP_IF_FLAGS_DIR_TO_HOST | MORSE_CHIP_IF_FLAGS_DIR_TO_CHIP;
-
-	ret = morse_yaps_init(mors, yaps, flags);
+	ret = morse_yaps_init(mors, yaps);
 	if (ret) {
 		MORSE_YAPS_ERR(mors, "morse_yaps_init failed %d\n", ret);
 		goto err_exit;
@@ -747,11 +745,13 @@ int morse_yaps_hw_init(struct morse *mors)
 
 	INIT_WORK(&mors->recovery.hw_stop, morse_hw_stop_work);
 	INIT_WORK(&mors->chip_if_work, morse_yaps_work);
-	INIT_WORK(&mors->tx_stale_work, morse_yaps_stale_tx_work);
+	INIT_WORK(&mors->tx_stale_work, morse_chip_if_stale_tx_work);
+	INIT_WORK(&mors->traffic_control.work, morse_hw_traffic_control_work);
 
 	/* yaps irq will claim and release the bus */
 	morse_release_bus(mors);
 	morse_hw_enable_stop_notifications(mors, true);
+	morse_hw_enable_traffic_control_interrupts(mors, true);
 	morse_hw_headless_done_irq_enable(mors, false);
 
 	return ret;
@@ -774,8 +774,10 @@ void morse_yaps_hw_finish(struct morse *mors)
 	yaps = mors->chip_if->yaps;
 	morse_yaps_hw_enable_irqs(mors, false);
 	morse_yaps_finish(yaps);
+	cancel_work_sync(&mors->traffic_control.work);
 	cancel_work_sync(&mors->chip_if_work);
 	cancel_work_sync(&mors->tx_stale_work);
+	morse_chip_if_skbqs_finish(mors);
 	cancel_work_sync(&mors->recovery.hw_stop);
 	if (yaps->aux_data) {
 		kfree(yaps->aux_data->from_chip_buffer);

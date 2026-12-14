@@ -8,7 +8,7 @@ else
 endif
 
 # Set 0 to a version number. This is done to match the Linux expectations
-override MORSE_VERSION = "0-rel_mm6108_2_2_2_2026_Sep_23"
+override MORSE_VERSION = "0-rel_mm8108_2_3_1_2026_Nov_12"
 
 USING_CLANG := $(shell $(CC) -v 2>&1 | grep -c "clang version")
 
@@ -42,6 +42,7 @@ ccflags-$(CONFIG_MORSE_TRACE_RX) += "-DCONFIG_MORSE_TRACE_RX"
 ccflags-$(CONFIG_MORSE_TRACE_HEADLESS) += "-DCONFIG_MORSE_TRACE_HEADLESS"
 ccflags-$(CONFIG_MORSE_TRACE_SUSPEND) += "-DCONFIG_MORSE_TRACE_SUSPEND"
 ccflags-$(CONFIG_MORSE_TRACE_SKBQ) += "-DCONFIG_MORSE_TRACE_SKBQ"
+ccflags-$(CONFIG_MORSE_TRACE_AIRTIME) += "-DCONFIG_MORSE_TRACE_AIRTIME"
 ccflags-$(CONFIG_ANDROID) += "-DCONFIG_ANDROID"
 
 ifneq ($(CONFIG_BACKPORT_VERSION),)
@@ -121,6 +122,12 @@ else
 	ccflags-y += "-DENABLE_WIPHY_DEFAULT=0"
 endif
 
+ifeq ($(CONFIG_MORSE_ENABLE_FNO),y)
+	ccflags-y += "-DENABLE_FNO_DEFAULT=1"
+else
+	ccflags-y += "-DENABLE_FNO_DEFAULT=0"
+endif
+
 ifneq (,$(filter 1 y,$(CONFIG_MORSE_REATTACH_HW)))
 	ccflags-y += "-DREATTACH_HW_DEFAULT=1"
 else
@@ -161,6 +168,7 @@ morse-y += watchdog.o
 morse-y += event.o
 morse-y += crc16_xmodem.o
 morse-y += offload.o
+morse-y += bus.o
 morse-y += bus_test.o
 morse-y += ocs.o
 morse-y += mbssid.o
@@ -180,7 +188,11 @@ morse-y += dot11ah/ie.o
 morse-y += dot11ah/reg.o
 morse-y += dot11ah/s1g_ieee80211.o
 morse-y += dot11ah/s1g_channels.o
+morse-y += dot11ah/s1g_channels_rules.o
 morse-y += dot11ah/reg_rules.o
+morse-y += dot11ah/reg_rules_00.o
+morse-y += dot11ah/s1g_channels_rules_00.o
+morse-y += dot11ah/s1g_channels_5ghz.o
 
 morse-$(CONFIG_PM) += wowlan.o
 morse-$(CONFIG_MORSE_MONITOR) += monitor.o
@@ -191,11 +203,13 @@ morse-$(CONFIG_MORSE_VENDOR_COMMAND) += vendor.o
 morse-$(CONFIG_MORSE_USER_ACCESS) += uaccess.o
 morse-$(CONFIG_MORSE_HW_TRACE) += hw_trace.o
 morse-$(CONFIG_ANDROID) += apf.o
+morse-y += fno.o
 
 morse-y += command.o
 morse-y += page_slicing.o
 morse-y += pageset.o
 morse-y += skbq.o
+morse-y += chip_if.o
 morse-y += raw.o
 morse-y += twt.o
 morse-y += bss_stats.o

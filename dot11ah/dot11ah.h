@@ -372,6 +372,9 @@ struct morse_dot11ah_s1g_assoc_resp {
 	u8 variable[];
 };
 
+/* Maximum number of BSSIDs held in the CSSID list */
+#define MORSE_CSSID_LIST_MAX_ENTRIES	256
+
 struct morse_dot11ah_cssid_item {
 	struct list_head list;
 	__le32 cssid;
@@ -744,11 +747,15 @@ struct morse_dot11ah_cssid_item *morse_dot11ah_find_bssid(const u8 bssid[ETH_ALE
  * Stores BSS information and S1G IEs for each BSS network, if its not already
  * stored. Each stored item is found by searching the integer value of BSSID,
  * which is expectd to be always non-NULL
+ *
+ * Return: 0 on success, -EINVAL if @bssid is NULL or the SSID / Mesh ID is longer
+ * than IEEE80211_MAX_SSID_LEN (the frame is malformed and should be dropped),
+ * -ENOMEM on allocation failure.
  */
-void morse_dot11ah_store_cssid(struct dot11ah_ies_mask *ies_mask, u16 capab_info, u8 *s1g_ies,
-			       int s1g_ies_len, const u8 *bssid,
-			       struct dot11ah_update_rx_beacon_vals *vals,
-			       __le16 fc);
+int morse_dot11ah_store_cssid(struct dot11ah_ies_mask *ies_mask, u16 capab_info, u8 *s1g_ies,
+			      int s1g_ies_len, const u8 *bssid,
+			      struct dot11ah_update_rx_beacon_vals *vals,
+			      __le16 fc);
 
 int morse_dot11ah_parse_ies(u8 *start, size_t len, struct dot11ah_ies_mask *ies_mask);
 
@@ -926,16 +933,25 @@ int morse_dot11ah_ignore_channel(int chan_s1g, u32 bw_mhz);
  */
 bool morse_dot11ah_is_multi_channelization_country(const char *alpha);
 
+/* Generated passive-scan region, not a real country - see the DOC comment in reg.c */
+#define CHANNEL_ALPHA_00 "00"
+
 /**
- * morse_reg_alpha_lookup () - Return the regulatory domain matching with alpha and
- * channelization scheme.
+ * morse_reg_00_regdom() - Return the "00" regdomain.
+ *
+ * Return: Pointer to the "00" morse_regdomain
+ */
+const struct morse_regdomain *morse_reg_00_regdom(void);
+
+/**
+ * morse_reg_domain_lookup() - Return the regulatory domain matching alpha, including "00".
  *
  * @alpha: A pointer to a country alpha
  * @channelization_scheme: Channelization scheme of the country
  *
  * Return: Pointer to morse_regdomain, NULL if no match is found
  */
-const struct morse_regdomain *morse_reg_alpha_lookup(const char *alpha, u32 channelization_scheme);
+const struct morse_regdomain *morse_reg_domain_lookup(const char *alpha, u32 channelization_scheme);
 
 /**
  * @brief Fill out a channel list with the available channels for the currently configured country

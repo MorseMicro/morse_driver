@@ -17,6 +17,31 @@ typedef int (*watchdog_callback_t)(struct morse *);
 int morse_watchdog_init(struct morse *mors);
 
 /**
+ * morse_watchdog_arm() - Enable the driver restart recovery flow.
+ *
+ * @mors: morse chip instance
+ *
+ * morse_watchdog_init() initialises the recovery work items but deliberately leaves the flow
+ * disarmed. Only call this once probe has fully succeeded, so that a bus failure later in probe
+ * (e.g. during hw attach or mac registration) cannot leave a driver restart queued against a
+ * device that probe is about to tear down.
+ */
+void morse_watchdog_arm(struct morse *mors);
+
+/**
+ * morse_watchdog_disarm() - Disable the driver restart recovery flow.
+ *
+ * @mors: morse chip instance
+ *
+ * Call this first thing on driver removal, before any teardown. Removal cancels the driver
+ * restart work and then keeps doing bus I/O (uaccess unregister, chip_if teardown, detach
+ * trigger, bus release). Those transactions can fail, and without disarming they could queue a
+ * fresh restart behind morse_mac_unregister()'s cancel_work_sync(), against a device that is
+ * being freed.
+ */
+void morse_watchdog_disarm(struct morse *mors);
+
+/**
  * morse_watchdog_cleanup() - Cancel an active watchdog timer and
  *                            release allocated memory.
  * @mors: The global morse config object
@@ -89,13 +114,31 @@ int morse_watchdog_resume(struct morse *mors);
 uint morse_watchdog_get_interval(struct morse *mors);
 
 /**
- * morse_watchdog_driver_restart() - Restart the driver.
+ * morse_watchdog_restart_sync() - Restart the chip and wait for it to come back up.
  *
  * @mors: morse chip instance
  *
- * Return 0 if success, else error code
+ * Reloads the firmware in the caller's context. The caller must hold @mors->lock. Use
+ * morse_watchdog_driver_restart() unless the caller must wait for the restart to finish.
+ *
+ * Return: 0 on success, else a negative errno.
  */
-int morse_watchdog_driver_restart(struct morse *mors);
+int morse_watchdog_restart_sync(struct morse *mors);
+
+/**
+ * morse_watchdog_driver_restart() - Queue a driver restart.
+ *
+ * @mors: morse chip instance
+ *
+ * The restart is rejected, and nothing is queued, if recovery has not been armed by
+ * morse_watchdog_arm(), or if a restart is already queued or running
+ *
+ * The `recovery.is_scheduled` is expected to be cleared:
+ *   1. At the end of driver restart work when it recovered the driver
+ *   2. After driver re-probe when driver restart work failed to recover and bus reset
+ *      is scheduled instead.
+ */
+void morse_watchdog_driver_restart(struct morse *mors);
 
 /**
  * morse_watchdog_health_check_finish() - Deinitialise the driver's healthcheck and watchdog.

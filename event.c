@@ -63,17 +63,6 @@ int morse_mac_event_recv(struct morse *mors, struct sk_buff *skb)
 	MORSE_DBG(mors, "EVT 0x%04x LEN %u\n", event_id, event_len);
 
 	switch (event_id) {
-	case MORSE_CMD_ID_EVT_STA_STATE: {
-		struct morse_cmd_evt_sta_state *sta_state_evt =
-			(struct morse_cmd_evt_sta_state *)event;
-
-		MORSE_DBG(mors, "State change event: addr %pM, aid %u, state %u\n",
-			sta_state_evt->sta_addr, sta_state_evt->aid, sta_state_evt->state);
-
-		ret = 0;
-
-		break;
-	}
 	case MORSE_CMD_ID_EVT_BEACON_LOSS: {
 		struct morse_cmd_evt_beacon_loss *bcn_loss_evt =
 			(struct morse_cmd_evt_beacon_loss *)event;
@@ -110,17 +99,10 @@ int morse_mac_event_recv(struct morse *mors, struct sk_buff *skb)
 		struct morse_cmd_evt_umac_traffic_control *umac_traffic_control =
 			(struct morse_cmd_evt_umac_traffic_control *)event;
 
-		if (is_fullmac_mode()) {
-			ret = morse_wiphy_traffic_control(mors,
+		morse_hw_traffic_control_notify(mors,
 						umac_traffic_control->pause_data_traffic,
 						le32_to_cpu(umac_traffic_control->sources));
-		} else {
-			ret = morse_mac_traffic_control(mors,
-						le16_to_cpu(umac_traffic_control->hdr.vif_id),
-						umac_traffic_control->pause_data_traffic,
-						le32_to_cpu(umac_traffic_control->sources));
-		}
-
+		ret = 0;
 		break;
 	}
 	case MORSE_CMD_ID_EVT_DHCP_LEASE_UPDATE: {

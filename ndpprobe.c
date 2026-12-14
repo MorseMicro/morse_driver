@@ -41,7 +41,7 @@ int morse_ndp_probe_req_rx(struct morse *mors, struct ieee80211_vif *vif,
 	struct morse_skbq *mq;
 	struct sk_buff *skb;
 	struct ieee80211_mgmt *probe_resp;
-	struct morse_skb_tx_info tx_info = { 0 };
+	union morse_skb_hdr_info skb_hdr_info = { 0 };
 	struct ieee80211_tx_info *info;
 	int unused_bw;
 	struct morse_vif *mors_vif = ieee80211_vif_to_morse_vif(vif);
@@ -66,10 +66,10 @@ int morse_ndp_probe_req_rx(struct morse *mors, struct ieee80211_vif *vif,
 	info = IEEE80211_SKB_CB(skb);
 	info->control.vif = vif;
 
-	mq = mors->cfg->ops->skbq_mgmt_tc_q(mors);
+	mq = morse_chip_if_mgmt_q(mors);
 	if (!mq) {
 		MORSE_ERR(mors,
-			  "%s: mors->cfg->ops->skbq_mgmt_tc_q failed, no matching Q found\n",
+			  "%s: morse_chip_if_mgmt_q failed, no matching Q found\n",
 			  __func__);
 		kfree_skb(skb);
 		return -EINVAL;
@@ -88,10 +88,10 @@ int morse_ndp_probe_req_rx(struct morse *mors, struct ieee80211_vif *vif,
 	}
 
 	/* Override channel bw with the bw of the probe request*/
-	morse_fill_tx_info(mors, &tx_info, skb, mors_vif, bw);
+	morse_fill_tx_info(mors, &skb_hdr_info.tx_info, skb, mors_vif, bw);
 
 	MORSE_DBG(mors, "Generated Probe Response for NDP probe request\n");
-	ret = morse_skbq_skb_tx(mq, &skb, &tx_info, MORSE_SKB_CHAN_MGMT);
+	ret = morse_skbq_skb_tx(mq, &skb, &skb_hdr_info, MORSE_SKB_CHAN_MGMT);
 	if (ret)
 		MORSE_ERR(mors, "%s failed\n", __func__);
 	return ret;

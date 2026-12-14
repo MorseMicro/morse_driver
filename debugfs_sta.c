@@ -380,7 +380,7 @@ static ssize_t morse_sta_last_tx_rate_read(struct file *file,
 {
 	struct ieee80211_sta *sta = file->private_data;
 	struct morse_sta *mors_sta = (struct morse_sta *)sta->drv_priv;
-	struct mmrc_rate *rate = &mors_sta->last_sta_tx_rate;
+	struct mmrc_rate rate = READ_ONCE(mors_sta->last_tx_rate);
 	ssize_t bufsz = 128;
 	ssize_t ret;
 	char *buf, *p;
@@ -391,14 +391,14 @@ static ssize_t morse_sta_last_tx_rate_read(struct file *file,
 		return -ENOMEM;
 	p = buf;
 
-	kbps = BPS_TO_KBPS(mmrc_calculate_theoretical_throughput(*rate));
+	kbps = BPS_TO_KBPS(mmrc_calculate_theoretical_throughput(rate));
 	p += scnprintf(p, bufsz + buf - p,
 		       "%u.%u Mbps  MCS %u  %uMHz  %uSS  %s\n",
 		       kbps / 1000, kbps % 1000,
-		       rate->rate,
-		       morse_ratecode_bw_index_to_s1g_bw_mhz(rate->bw),
-		       rate->ss + 1,
-		       rate->guard == MMRC_GUARD_SHORT ? "SGI" : "LGI");
+		       rate.rate,
+		       morse_ratecode_bw_index_to_s1g_bw_mhz(rate.bw),
+		       rate.ss + 1,
+		       rate.guard == MMRC_GUARD_SHORT ? "SGI" : "LGI");
 	ret = simple_read_from_buffer(userbuf, count, ppos, buf, p - buf);
 	kfree(buf);
 	return ret;
@@ -464,7 +464,7 @@ static ssize_t morse_sta_traffic_stats_read(struct file *file, char __user *user
 	struct ieee80211_sta *sta = file->private_data;
 	struct morse_sta *mors_sta = (struct morse_sta *)sta->drv_priv;
 	struct morse_sta_stats *stats = mors_sta->bss_stats_sta.stats;
-	static const char * const ac_names[] = { "BE", "BK", "VI", "VO" };
+	static const char * const ac_names[] = { "VO", "VI", "BE", "BK" };
 	ssize_t bufsz = 1024;
 	ssize_t ret;
 	char *buf, *p;

@@ -45,14 +45,6 @@
 /** Must be power ^2 and >= CACHED_PAGES_MAX */
 #define CACHED_PAGES_KFIFO_LEN 32
 
-/**
- * Number of TX queues used to store different priority packets
- *
- * Nominally, this should be equal to the number of QoS queues the chip supports
- *
- */
-#define PAGESET_TX_SKBQ_MAX 4
-
 extern const struct chip_if_ops morse_pageset_ops;
 
 struct morse_page {
@@ -69,11 +61,6 @@ struct morse_pager_pkt_memory {
 
 struct morse_pageset {
 	struct morse *mors;
-	struct morse_skbq data_qs[PAGESET_TX_SKBQ_MAX];
-	struct morse_skbq beacon_q;
-	struct morse_skbq mgmt_q;
-	struct morse_skbq cmd_q;
-	u8 flags;
 
 	/* @lock: Protects access to the populated and return pagers that make up this pageset */
 	struct mutex lock;

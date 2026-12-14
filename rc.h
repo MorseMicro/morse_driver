@@ -16,8 +16,10 @@
 #include <linux/kfifo.h>
 #include <linux/if_ether.h>
 
-#if KERNEL_VERSION(5, 10, 0) <= MAC80211_VERSION_CODE
-/* #define AIRTIME_REPORTING_SUPPORTED - not yet supported */
+#ifdef MORSE_MAC80211_S1G_FEATURE_AQL
+/* Supported on LTS kernels >= 5.10 */
+#define MORSE_AIRTIME_REPORTING_SUPPORTED
+#define MORSE_AQL_SUPPORTED
 #endif
 
 /* This initial value is for MMRC, and there is another in minstrel_rc.h for Minstrel */
@@ -49,6 +51,8 @@ struct mmrc_feedback_log_entry {
 	struct mmrc_rate_table rates;
 };
 #endif
+
+struct morse_sta;
 
 struct morse_rc {
 	/* Serialise rate control queue manipulation and timer functions */
@@ -125,17 +129,21 @@ void morse_rc_sta_state_check(struct morse *mors,
 			      enum ieee80211_sta_state new_state);
 
 /**
- * Validate an MMRC rate descriptor against supported ranges.
+ * Validate an MMRC rate descriptor against supported ranges, and optionally
+ * against a STA's capabilities.
  *
  * @param rate MMRC rate structure
+ * @param caps STA capabilities to check the rate against
  *
  * @return true if the bandwidth and MCS index are within supported ranges,
  *         false otherwise.
  */
-static inline bool mmrc_rate_is_valid(const struct mmrc_rate *rate)
+static inline bool mmrc_rate_is_valid(const struct mmrc_rate *rate,
+				       const struct mmrc_sta_capabilities *caps)
 {
-	return (rate && rate->bw < MMRC_SUPP_NUM_BW &&
-			rate->rate < MMRC_SUPP_NUM_MCS);
+	return (rate && rate->bw < MMRC_SUPP_NUM_BW && rate->rate < MMRC_SUPP_NUM_MCS &&
+		(!caps || ((caps->bandwidth & MMRC_MASK(rate->bw)) &&
+			   (caps->rates & MMRC_MASK(rate->rate)))));
 }
 
 /**
@@ -182,5 +190,25 @@ void morse_rc_vif_update_mcast_rate(struct morse *mors, struct morse_vif *mors_v
  * Return: Airtime in microseconds, or 0 if the rate is invalid or unsupported.
  */
 u32 morse_rc_calculate_airtime(morse_rate_code_t rc, size_t size);
+
+/**
+ * morse_rc_sta_init_last_best_rate() - Mark a STA as having no best rate.
+ *
+ * @msta: Morse STA to initialise
+ */
+void morse_rc_sta_init_last_best_rate(struct morse_sta *msta);
+
+/**
+ * morse_rc_sta_get_last_best_rate() - Get a STA's best rate as of the last RC update.
+ *
+ * Lockless. The value is published by the RC work, so it may be up to one RC update
+ * period old.
+ *
+ * @msta: Morse STA to query
+ * @rate: Filled with the best rate
+ *
+ * Return: true if @rate is valid, false if the STA has no rate table or rate yet
+ */
+bool morse_rc_sta_get_last_best_rate(struct morse_sta *msta, struct mmrc_rate *rate);
 
 #endif /* !_MORSE_RC_H_ */

@@ -176,14 +176,6 @@ void morse_wiphy_disconnected(struct morse *mors);
 void morse_wiphy_disconnected_work_nolock(struct morse *mors, struct morse_vif *mors_vif);
 
 /**
- * morse_wiphy_traffic_control() -  Pause or resume traffic
- * @mors: morse device instance
- * @pause_data_traffic: true to pause, false to resume
- * @sources: source of traffic control
- */
-int morse_wiphy_traffic_control(struct morse *mors, bool pause_data_traffic, int sources);
-
-/**
  * morse_wiphy_rx_mgmt() -	Receive 802.11 management frame
  * @mors: morse device instance
  * @skb: SKB packet
@@ -327,12 +319,6 @@ static inline void morse_wiphy_disconnected(struct morse *mors)
 static inline void
 morse_wiphy_disconnected_work_nolock(struct morse *mors, struct morse_vif *mors_vif)
 {
-}
-
-static inline int
-morse_wiphy_traffic_control(struct morse *mors, bool pause_data_traffic, int sources)
-{
-	return -ENOTSUPP;
 }
 
 static inline void morse_wiphy_rx_mgmt(struct morse *mors,

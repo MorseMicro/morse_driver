@@ -14,9 +14,11 @@
 #include <net/mac80211.h>
 
 #include "bus.h"
+#include "command.h"
 #include "coredump.h"
 #include "debug.h"
 #include "firmware.h"
+#include "fno.h"
 #include "hw.h"
 #include "led.h"
 #include "mac.h"
@@ -85,6 +87,9 @@ static void morse_watchdog_quiesce_before_restart(struct morse *mors)
 	if (is_fullmac_mode()) {
 		morse_wiphy_stop_tx_queues(mors);
 		return;
+	} else if (is_fno_mode()) {
+		morse_fno_stop_tx_queues(mors);
+		return;
 	}
 
 	ieee80211_stop_queues(mors->hw);
@@ -94,6 +99,8 @@ static void morse_watchdog_restore_after_restart(struct morse *mors)
 {
 	if (is_fullmac_mode()) {
 		morse_wiphy_restarted(mors);
+	} else if (is_fno_mode()) {
+		morse_fno_restarted(mors);
 	} else if (morse_mlme_is_started(mors)) {
 		mors->mlme.in_reconfig = true;
 		ieee80211_restart_hw(mors->hw);
@@ -104,11 +111,13 @@ static void morse_watchdog_intf_cleanup_during_restart(struct morse *mors)
 {
 	if (is_fullmac_mode())
 		morse_wiphy_cleanup(mors);
+	else if (is_fno_mode())
+		morse_fno_cleanup_during_restart(mors);
 	else
 		morse_mac_cleanup_during_restart(mors);
 }
 
-static int morse_watchdog_restart(struct morse *mors)
+int morse_watchdog_restart_sync(struct morse *mors)
 {
 	int ret;
 	u32 chip_id;
@@ -132,24 +141,27 @@ static int morse_watchdog_restart(struct morse *mors)
 	 */
 	morse_bus_set_irq(mors, false);
 	morse_hw_irq_clear(mors);
+	clear_bit(MORSE_STATE_FLAG_HW_STOP_PENDING, &mors->state_flags);
 	/* Stop Tx */
 	morse_watchdog_quiesce_before_restart(mors);
 
-	set_bit(MORSE_STATE_FLAG_DATA_TX_STOPPED, &mors->state_flags);
+	set_bit(MORSE_STATE_FLAG_HW_BLOCKS_TX_ENQUEUE, &mors->state_flags);
 	set_bit(MORSE_STATE_FLAG_DATA_QS_STOPPED, &mors->state_flags);
 
 #if KERNEL_VERSION(5, 9, 0) <= MAC80211_VERSION_CODE
 	if (morse_mac_is_airtime_fairness_enabled())
-		tasklet_kill(&mors->tasklet_txq);
+		cancel_work_sync(&mors->txq_pull_work);
 #endif
 
 	/* Allow time for in-transit tx/rx packets to settle */
 	mdelay(20);
+	cancel_work_sync(&mors->traffic_control.work);
 	cancel_work_sync(&mors->chip_if_work);
 	cancel_work_sync(&mors->tx_stale_work);
 	WRITE_ONCE(mors->chip_if->event_flags, 0);
-	mors->cfg->ops->flush_tx_data(mors);
-	mors->cfg->ops->flush_cmds(mors);
+	morse_chip_if_flush_tx_data(mors);
+	morse_chip_if_flush_cmds(mors);
+	morse_hw_traffic_control_reset(mors);
 
 	morse_claim_bus(mors);
 	ret = morse_reg32_read(mors, MORSE_REG_CHIP_ID(mors), &chip_id);
@@ -178,11 +190,19 @@ static int morse_watchdog_restart(struct morse *mors)
 
 	morse_watchdog_intf_cleanup_during_restart(mors);
 
+	if (is_fno_mode()) {
+		ret = morse_fno_firmware_sync(mors, reset_hw);
+		if (ret < 0) {
+			MORSE_ERR(mors, "%s: Failed to reset firmware (errno:%d)", __func__, ret);
+			goto exit;
+		}
+	} else {
 		ret = morse_firmware_prepare(mors, reset_hw, reattach_hw);
 		if (ret < 0) {
 			MORSE_ERR(mors, "%s: Failed to re-load firmware (errno:%d)", __func__, ret);
 			goto exit;
 		}
+	}
 
 	ret = mors->cfg->ops->hw_restarted(mors);
 	if (ret) {
@@ -202,6 +222,7 @@ static int morse_watchdog_restart(struct morse *mors)
 	morse_hw_set_state(mors, MORSE_HW_STATE_ON);
 	morse_bus_set_irq(mors, true);
 	morse_led_restore_after_restart(mors);
+	morse_cmd_heartbeat_restore(mors);
 	morse_watchdog_restore_after_restart(mors);
 exit:
 	if (ret) {
@@ -213,24 +234,34 @@ exit:
 	return ret;
 }
 
-/* Schedule the restart work from wherever a code restart
- * is deemed necessary. This can be triggered directly from the debugfs
- * or will be scheduled indirectly from a watchdog timeout.
+/**
+ * morse_watchdog_restart_work() - Restart the driver to recover the chip.
+ *
+ * @work: the recovery.driver_restart work item
+ *
+ * Queued by morse_watchdog_driver_restart() from wherever a driver restart is deemed
+ * necessary. This can be triggered directly from debugfs, or indirectly from a watchdog
+ * timeout, a health check failure or repeated bus errors.
  */
 static void morse_watchdog_restart_work(struct work_struct *work)
 {
 	int ret;
+	int auto_recovery_enabled = false;
 	struct morse *mors = container_of(work, struct morse, recovery.driver_restart);
 
 	mutex_lock(&mors->lock);
 	morse_watchdog_pause(mors);
-	ret = morse_watchdog_restart(mors);
+	auto_recovery_enabled = morse_bus_get_auto_recovery(mors);
+	if (auto_recovery_enabled)
+		morse_bus_set_auto_recovery(mors, false);
+	ret = morse_watchdog_restart_sync(mors);
 
 	if (!ret) {
 		mors->restart_counter++;
 		morse_watchdog_resume(mors);
 		MORSE_INFO(mors, "%s: HW restart success (count:%d)",
 				   __func__, mors->restart_counter);
+		mors->recovery.is_scheduled = false;
 	} else {
 		MORSE_ERR(mors, "%s: HW restart failed (errno:%d, count:%d)",
 				  __func__,
@@ -243,7 +274,8 @@ static void morse_watchdog_restart_work(struct work_struct *work)
 		morse_watchdog_cleanup(mors);
 		schedule_work(&mors->recovery.bus_reset);
 	}
-
+	if (auto_recovery_enabled)
+		morse_bus_set_auto_recovery(mors, true);
 	mutex_unlock(&mors->lock);
 }
 
@@ -252,6 +284,7 @@ static void morse_watchdog_health_check_work(struct work_struct *work)
 	int ret;
 	int retries = 0;
 	bool restart = false;
+	bool auto_recovery_enabled = false;
 	struct morse *mors = container_of(work, struct morse, recovery.health_check);
 
 	mutex_lock(&mors->lock);
@@ -276,9 +309,16 @@ static void morse_watchdog_health_check_work(struct work_struct *work)
 	if (test_bit(MORSE_STATE_FLAG_SYSTEM_IN_SUSPEND, &mors->state_flags))
 		goto exit;
 
+	auto_recovery_enabled = morse_bus_get_auto_recovery(mors);
+	if (auto_recovery_enabled)
+		morse_bus_set_auto_recovery(mors, false);
+
 	do {
 		ret = morse_cmd_health_check(mors);
 	} while (ret && retries++ < MORSE_HEALTH_CHECK_RETRIES);
+
+	if (auto_recovery_enabled)
+		morse_bus_set_auto_recovery(mors, true);
 
 	if (ret) {
 		MORSE_ERR(mors, "%s: failed (ret:%d)\n", __func__, ret);
@@ -312,23 +352,39 @@ int morse_watchdog_init(struct morse *mors)
 {
 	int ret = 0;
 
-		INIT_WORK(&mors->recovery.health_check, morse_watchdog_health_check_work);
 	INIT_WORK(&mors->recovery.bus_reset, morse_watchdog_reset_work);
 	INIT_WORK(&mors->recovery.driver_restart, morse_watchdog_restart_work);
-	mors->recovery.is_ready = true;
+	mutex_init(&mors->watchdog.lock);
 
+	/* FNO relies on the chip's own watchdog, no need for driver health check */
+	if (is_fno_mode())
+		return 0;
+
+	INIT_WORK(&mors->recovery.health_check, morse_watchdog_health_check_work);
 	HTIMER_INIT(&mors->watchdog.timer, &morse_watchdog_fire, CLOCK_MONOTONIC, HRTIMER_MODE_REL);
 	mors->watchdog.interval_secs = watchdog_interval_secs;
 	mors->watchdog.ping = morse_watchdog_ping_health_check;
 	mors->watchdog.consumers = 0;
 	mors->watchdog.paused = 0;
 
-	mutex_init(&mors->watchdog.lock);
-
 	if (enable_watchdog)
 		ret = morse_watchdog_start(mors);
 
 	return ret;
+}
+
+void morse_watchdog_arm(struct morse *mors)
+{
+	mors->recovery.is_ready = true;
+	MORSE_DBG(mors, "Recovery armed\n");
+	if (is_fno_mode())
+		morse_fno_status_notify(mors);
+}
+
+void morse_watchdog_disarm(struct morse *mors)
+{
+	mors->recovery.is_ready = false;
+	MORSE_DBG(mors, "Recovery disarmed\n");
 }
 
 int morse_watchdog_start(struct morse *mors)
@@ -468,16 +524,28 @@ int morse_watchdog_cleanup(struct morse *mors)
 	return 0;
 }
 
-int morse_watchdog_driver_restart(struct morse *mors)
+void morse_watchdog_driver_restart(struct morse *mors)
 {
+	if (!mors->recovery.is_ready) {
+		MORSE_WARN(mors, "%s: Recovery is not armed\n", __func__);
+		return;
+	}
+
+	if (mors->recovery.is_scheduled) {
+		MORSE_WARN(mors, "%s: A driver restart is already queued or running\n", __func__);
+		return;
+	}
+
+	mors->recovery.is_scheduled = true;
 	schedule_work(&mors->recovery.driver_restart);
 	MORSE_INFO(mors, "Scheduled a driver reset ...\n");
-
-	return 0;
 }
 
 void morse_watchdog_health_check_finish(struct morse *mors)
 {
+	if (is_fno_mode())
+		return;
+
 	if (enable_watchdog)
 		morse_watchdog_cleanup(mors);
 

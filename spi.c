@@ -15,6 +15,7 @@
 #include <linux/spi/spi.h>
 #include <linux/gpio.h>
 
+#include "fno.h"
 #include "morse.h"
 #include "debug.h"
 #include "bus.h"
@@ -1288,6 +1289,11 @@ static int morse_spi_setup_irq(struct morse_spi *mspi)
 					    IRQF_TRIGGER_LOW) | IRQF_ONESHOT, "Morse SPI IRQ",
 					   mspi);
 
+	if (ret) {
+		spi->irq = 0;
+		gpio_free(mors->cfg->gpios.spi_irq);
+	}
+
 	return ret;
 }
 
@@ -1331,6 +1337,12 @@ static void morse_spi_remove(struct spi_device *spi)
 	mors = spi_get_drvdata(spi);
 	if (mors) {
 		struct morse_spi *mspi = (struct morse_spi *)mors->drv_priv;
+
+		/* Disarm watchdog and disable bus auto recovery so they do not
+		 * schedule driver restart work on driver removal.
+		 */
+		morse_watchdog_disarm(mors);
+		morse_bus_set_auto_recovery(mors, false);
 
 		reset_gpio = mors->cfg->gpios.reset;
 		detach_hw = morse_hw_can_detach(mors);
@@ -1446,7 +1458,8 @@ static const struct morse_bus_ops morse_spi_ops = {
 	.reset = morse_spi_bus_reset,
 	.set_irq = morse_spi_set_irq,
 	.config_burst_mode = morse_spi_config_burst_mode,
-	.bulk_alignment = MORSE_DEFAULT_BULK_ALIGNMENT
+	.bulk_alignment = MORSE_DEFAULT_BULK_ALIGNMENT,
+	.support_auto_recovery = false,
 };
 
 static int morse_spi_probe(struct spi_device *spi)
@@ -1489,13 +1502,6 @@ static int morse_spi_probe(struct spi_device *spi)
 		dev_err(&spi->dev, "morse_mac_create failed\n");
 		return -ENOMEM;
 	}
-
-	ret = morse_sysfs_init(mors);
-	if (ret) {
-		dev_err(&spi->dev, "morse_sysfs_init failed: %d\n", ret);
-		goto err_exit;
-	}
-	sysfs_init = true;
 
 	morse_hw_headless_init(mors);
 
@@ -1547,21 +1553,25 @@ static int morse_spi_probe(struct spi_device *spi)
 	}
 
 	/* setting gpio pin configs from device tree */
-	if (morse_of_probe(&spi->dev, &gpios, morse_spi_of_match) < 0)
+	ret = morse_of_probe(&spi->dev, &gpios, morse_spi_of_match);
+	if (ret < 0)
 		goto err_exit;
 
 	if (gpios.reset < 0) {
 		MORSE_SPI_ERR(mors, "Required property reset-gpios not found in device tree\n");
+		ret = -EINVAL;
 		goto err_exit;
 	}
 
 	if (gpios.spi_irq < 0) {
 		MORSE_SPI_ERR(mors, "Required property spi-irq-gpios not found in device tree\n");
+		ret = -EINVAL;
 		goto err_exit;
 	}
 	reset_gpio = gpios.reset;
 
 	reset_spi = !morse_hw_should_reattach();
+	reset_spi &= !is_fno_mode();
 
 	if (reset_spi)
 		morse_spi_reset(reset_gpio, spi);
@@ -1630,14 +1640,21 @@ static int morse_spi_probe(struct spi_device *spi)
 		goto err_exit;
 	}
 
+	ret = morse_sysfs_init(mors);
+	if (ret) {
+		dev_err(&spi->dev, "morse_sysfs_init failed: %d\n", ret);
+		goto err_exit;
+	}
+	sysfs_init = true;
+
 #ifdef CONFIG_MORSE_USER_ACCESS
 	morse_spi_uaccess = uaccess_alloc();
-	uaccess_allocated = true;
 	if (IS_ERR(morse_spi_uaccess)) {
 		MORSE_PR_ERR(FEATURE_ID_SPI, "uaccess_alloc() failed\n");
 		ret = PTR_ERR(morse_spi_uaccess);
 		goto err_exit;
 	}
+	uaccess_allocated = true;
 	ret = uaccess_init(morse_spi_uaccess);
 	if (ret) {
 		MORSE_PR_ERR(FEATURE_ID_SPI, "uaccess_init() failed: %d\n", ret);
@@ -1645,15 +1662,20 @@ static int morse_spi_probe(struct spi_device *spi)
 	}
 
 	ret = uaccess_device_register(mors, morse_spi_uaccess, &spi->dev);
-	uaccess_registered = true;
 	if (ret) {
 		MORSE_SPI_ERR(mors, "uaccess_device_register() failed: %d\n", ret);
 		goto err_exit;
 	}
+	uaccess_registered = true;
 #endif
 
 	mutex_lock(&mors->lock);
+	if (is_fno_mode()) {
+		ret = morse_fno_firmware_sync(mors, false);
+		attach = true;
+	} else {
 		ret = morse_firmware_prepare(mors, reset_hw, morse_hw_should_reattach());
+	}
 	if (!ret || ret == -EALREADY)
 		morse_hw_set_state(mors, MORSE_HW_STATE_ON);
 	mutex_unlock(&mors->lock);
@@ -1713,16 +1735,16 @@ static int morse_spi_probe(struct spi_device *spi)
 
 	/* Enable SPI interrupts before callng ieee80211_register_hw() or morse_wiphy_register */
 	ret = morse_spi_setup_irq(mspi);
-	irq_enabled = true;
 	if (ret) {
 		MORSE_SPI_ERR(mors, "morse_spi_setup_irq() failed: %d\n", ret);
 		goto err_exit;
 	}
+	irq_enabled = true;
 
 	if (!morse_test_mode_enabled(test_mode)) {
 		ret = morse_watchdog_init(mors);
 		if (ret) {
-			MORSE_SPI_ERR(mors, "morse_watchdog_health_check_init failed %d\n", ret);
+			MORSE_SPI_ERR(mors, "morse_watchdog_init failed %d\n", ret);
 			goto err_exit;
 		}
 		health_check_init_done = true;
@@ -1758,6 +1780,11 @@ static int morse_spi_probe(struct spi_device *spi)
 	if (mors->firmware_flags & MORSE_FW_FLAGS_FAILSAFE_MODE)
 		dev_err(&spi->dev, "Chip started in failsafe mode\n");
 
+	/* Probe has succeeded - enable watchdog and bus auto recovery */
+	if (health_check_init_done)
+		morse_watchdog_arm(mors);
+	morse_bus_set_auto_recovery(mors, true);
+
 	return ret;
 
 err_exit:
@@ -1781,15 +1808,14 @@ err_exit:
 	if (uaccess_registered)
 		uaccess_device_unregister(mors);
 	if (uaccess_allocated) {
-		morse_spi_disable_irq(mspi);
 		uaccess_cleanup(morse_spi_uaccess);
 		morse_spi_uaccess = NULL;
 	}
 #endif
-	if (mspi_data_allocated)
-		kfree(mspi->data);
 	if (sysfs_init)
 		morse_sysfs_finish(mors);
+	if (mspi_data_allocated)
+		kfree(mspi->data);
 	if (mors)
 		morse_mac_destroy(mors);
 

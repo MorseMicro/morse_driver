@@ -1,11 +1,13 @@
 /*
  * Copyright 2025 Morse Micro
  */
+
+#include "morse.h"
+#include "coredump.h"
 #include "sysfs.h"
 #include "debug.h"
 #include "mac.h"
 #include "scan_result_cache.h"
-#include "morse.h"
 
 #if KERNEL_VERSION(5, 10, 0) <= LINUX_VERSION_CODE
 #define MORSE_SYSFS_EMIT(_buf, _fmt, ...) sysfs_emit(_buf, _fmt, ##__VA_ARGS__)
@@ -81,21 +83,160 @@ static ssize_t firmware_path_show(struct device *dev, struct device_attribute *a
 	return len;
 }
 
-static DEVICE_ATTR_RO(boot_code);
-static DEVICE_ATTR_RO(board_type);
-static DEVICE_ATTR_RO(countries);
-static DEVICE_ATTR_RO(firmware_path);
+static ssize_t firmware_version_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	struct morse *mors = dev_get_drvdata(dev);
 
-static struct attribute *sysfs_attrs[] = {
-	&dev_attr_boot_code.attr,
+	if (!mors)
+		return -ENODEV;
+
+	if (!morse_firmware_version_is_set(mors))
+		return -ENODATA;
+
+	return MORSE_SYSFS_EMIT(buf, "%s\n", mors->fw_version);
+}
+
+static ssize_t hw_version_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	struct morse *mors = dev_get_drvdata(dev);
+
+	if (!mors)
+		return -ENODEV;
+
+	if (!mors->chip_id || !mors->cfg)
+		return -ENODATA;
+
+	return MORSE_SYSFS_EMIT(buf, "%s\n", mors->cfg->get_hw_version(mors->chip_id));
+}
+
+static ssize_t beacon_country_ie_show(struct device *dev, struct device_attribute *attr,
+				      char *buf)
+{
+	struct morse *mors = dev_get_drvdata(dev);
+
+	if (!mors)
+		return -EINVAL;
+
+	return MORSE_SYSFS_EMIT(buf, "%d\n", mors->beacon_country_ie);
+}
+
+static ssize_t beacon_country_ie_store(struct device *dev, struct device_attribute *attr,
+				       const char *buf, size_t count)
+{
+	struct morse *mors = dev_get_drvdata(dev);
+	int ret;
+	bool enable;
+
+	if (!mors)
+		return -EINVAL;
+
+	ret = kstrtobool(buf, &enable);
+	if (ret)
+		return ret;
+
+	mors->beacon_country_ie = enable;
+
+	return count;
+}
+
+static ssize_t digital_reset_store(struct device *dev, struct device_attribute *attr,
+				   const char *buf, size_t size)
+{
+	struct morse *mors = dev_get_drvdata(dev);
+	bool val;
+	int ret;
+
+	if (WARN_ON(!mors))
+		return -ENODEV;
+
+	ret = kstrtobool(buf, &val);
+	if (ret)
+		return ret;
+
+	if (val)
+		morse_watchdog_driver_restart(mors);
+
+	return size;
+}
+
+static ssize_t coredump_trigger_store(struct device *dev, struct device_attribute *attr,
+				      const char *buf, size_t size)
+{
+	DECLARE_COMPLETION_ONSTACK(user_coredump_comp);
+	struct morse *mors = dev_get_drvdata(dev);
+	unsigned long rem;
+	bool val;
+	int ret;
+
+	if (WARN_ON(!mors))
+		return -ENODEV;
+
+	ret = kstrtobool(buf, &val);
+	if (ret)
+		return ret;
+
+	if (!val)
+		return -EINVAL;
+
+	mutex_lock(&mors->lock);
+	ret = morse_coredump_new(mors, MORSE_COREDUMP_REASON_USER_REQUEST);
+	if (ret)
+		goto err_unlock;
+	mors->user_coredump_comp = &user_coredump_comp;
+	set_bit(MORSE_STATE_FLAG_DO_COREDUMP, &mors->state_flags);
+	mutex_unlock(&mors->lock);
+
+	morse_watchdog_driver_restart(mors);
+
+	rem = wait_for_completion_timeout(&user_coredump_comp,
+					  msecs_to_jiffies(MORSE_COREDUMP_TIMEOUT_MS));
+
+	mutex_lock(&mors->lock);
+	mors->user_coredump_comp = NULL;
+	mutex_unlock(&mors->lock);
+
+	if (rem == 0)
+		return -ETIMEDOUT;
+	return size;
+
+err_unlock:
+	mutex_unlock(&mors->lock);
+	return ret;
+}
+
+static DEVICE_ATTR_RW(beacon_country_ie);
+static DEVICE_ATTR_RO(board_type);
+static DEVICE_ATTR_RO(boot_code);
+static DEVICE_ATTR_WO(coredump_trigger);
+static DEVICE_ATTR_RO(countries);
+static DEVICE_ATTR_WO(digital_reset);
+static DEVICE_ATTR_RO(firmware_path);
+static DEVICE_ATTR_RO(firmware_version);
+static DEVICE_ATTR_RO(hw_version);
+
+static struct attribute *morse_common_sysfs_attrs[] = {
 	&dev_attr_board_type.attr,
+	&dev_attr_boot_code.attr,
+	&dev_attr_coredump_trigger.attr,
+	&dev_attr_digital_reset.attr,
+	&dev_attr_firmware_version.attr,
+	&dev_attr_hw_version.attr,
+	NULL,
+};
+
+static const struct attribute_group morse_common_sysfs_attr_group = {
+	.attrs = morse_common_sysfs_attrs,
+};
+
+static struct attribute *morse_wifi_sysfs_attrs[] = {
+	&dev_attr_beacon_country_ie.attr,
 	&dev_attr_countries.attr,
 	&dev_attr_firmware_path.attr,
 	NULL,
 };
 
-static const struct attribute_group sysfs_attr_group = {
-	.attrs = sysfs_attrs,
+static const struct attribute_group morse_wifi_sysfs_attr_group = {
+	.attrs = morse_wifi_sysfs_attrs,
 };
 
 static ssize_t aid_show(struct device *dev,
@@ -206,12 +347,22 @@ int morse_sysfs_init(struct morse *mors)
 	if (ret)
 		goto err;
 
-	ret = sysfs_create_group(&mors->dev->kobj, &sysfs_attr_group);
+	ret = sysfs_create_group(&mors->dev->kobj, &morse_common_sysfs_attr_group);
 	if (ret < 0)
 		goto err_finish_scan_cache;
 
+	if (is_fno_mode())
+		/* Wifi-related sysfs entries are not applicable to FNO mode. */
+		return 0;
+
+	ret = sysfs_create_group(&mors->dev->kobj, &morse_wifi_sysfs_attr_group);
+	if (ret < 0)
+		goto err_remove_common_group;
+
 	return 0;
 
+err_remove_common_group:
+	sysfs_remove_group(&mors->dev->kobj, &morse_common_sysfs_attr_group);
 err_finish_scan_cache:
 	scan_result_cache_sysfs_finish(mors);
 err:
@@ -221,6 +372,7 @@ err:
 
 void morse_sysfs_finish(struct morse *mors)
 {
-	sysfs_remove_group(&mors->dev->kobj, &sysfs_attr_group);
+	sysfs_remove_group(&mors->dev->kobj, &morse_wifi_sysfs_attr_group);
+	sysfs_remove_group(&mors->dev->kobj, &morse_common_sysfs_attr_group);
 	scan_result_cache_sysfs_finish(mors);
 }

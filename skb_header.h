@@ -166,6 +166,7 @@ enum morse_skb_channel {
 	MORSE_SKB_CHAN_BEACON = 0x3,
 	MORSE_SKB_CHAN_MGMT = 0x4,
 	MORSE_SKB_CHAN_WIPHY = 0x5,
+	MORSE_SKB_CHAN_MMAGIC = 0x6,
 	MORSE_SKB_CHAN_INTERNAL_CRIT_BEACON = 0x80,
 	MORSE_SKB_CHAN_LOOPBACK = 0xEE,
 	MORSE_SKB_CHAN_COMMAND = 0xFE,
@@ -187,6 +188,8 @@ static inline const char *morse_skb_channel_name(enum morse_skb_channel channel)
 		return "mgmt";
 	case MORSE_SKB_CHAN_WIPHY:
 		return "wiphy";
+	case MORSE_SKB_CHAN_MMAGIC:
+		return "mmagic";
 	case MORSE_SKB_CHAN_LOOPBACK:
 		return "loopback";
 	case MORSE_SKB_CHAN_COMMAND:
@@ -311,6 +314,19 @@ struct morse_skb_rx_status {
 } __packed;
 
 /**
+ * union morse_skb_hdr_info - per channel information carried in the morse skb header
+ *
+ * @tx_info: TX information
+ * @tx_status: TX status feedback
+ * @rx_status: RX status feedback
+ */
+union morse_skb_hdr_info {
+	struct morse_skb_tx_info tx_info;
+	struct morse_skb_tx_status tx_status;
+	struct morse_skb_rx_status rx_status;
+} __packed;
+
+/**
  * struct morse_buff_skb_header - morse skb header
  *
  * structure size should be word aligned
@@ -319,9 +335,7 @@ struct morse_skb_rx_status {
  * @channel: flags for the skb. Mapping from enum morse_skb_channel
  * @len: length of data section
  * @offset: padding from end of skb header to start of data, so skb can be aligned on the host
- * @tx_info: TX information
- * @tx_status: TX status feedback
- * @rx_status: RX status feedback
+ * @u: per channel information, interpreted according to @channel
  */
 struct morse_buff_skb_header {
 	u8 sync;
@@ -330,11 +344,7 @@ struct morse_buff_skb_header {
 	u8 offset;
 	u8 checksum_lower;
 	__le16 checksum_upper;
-	union {
-		struct morse_skb_tx_info tx_info;
-		struct morse_skb_tx_status tx_status;
-		struct morse_skb_rx_status rx_status;
-	};
+	union morse_skb_hdr_info u;
 } __packed;
 
 #endif /* !_MORSE_SKB_HEADER_H_ */

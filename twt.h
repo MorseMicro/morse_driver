@@ -367,8 +367,10 @@ int morse_twt_initialise_agreement(struct morse_twt_agreement_data *twt_data, u8
  *
  * @mors Global morse structure
  * @mors_vif Morse VIF
+ * @mors_vif_conf Persistent config of the VIF
  */
-void morse_twt_reconfig(struct morse *mors, struct morse_vif *mors_vif);
+void morse_twt_reconfig(struct morse *mors, struct morse_vif *mors_vif,
+			const struct morse_persistent_vif_configs *mors_vif_conf);
 
  /**
   * morse_dot11_is_twt_setup_action_frame() - Checks if TWT setup action frame

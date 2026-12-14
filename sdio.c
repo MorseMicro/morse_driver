@@ -16,8 +16,8 @@
 #include <linux/mmc/sdio_ids.h>
 #include <linux/mmc/sdio.h>
 #include <linux/mmc/sd.h>
-#include <linux/pm_runtime.h>
 
+#include "fno.h"
 #include "hw.h"
 #include "morse.h"
 #include "bus.h"
@@ -44,9 +44,6 @@ MODULE_PARM_DESC(sdio_clk_debugfs,
 
 /** Minimum string length for the path of SDIO-CLK switching */
 #define MIN_STRLEN_SDIO_CLK_PATH 20
-
-/** Power management runtime auto-suspend delay value in milliseconds */
-#define PM_RUNTIME_AUTOSUSPEND_DELAY_MS 50
 
 /**
  * Put the SDIO-clk back to where it was before. If SDIO-clk is set to 42MHz in
@@ -671,17 +668,11 @@ static void morse_sdio_bus_enable(struct morse *mors, bool enable)
 		sdio->enabled = true;
 		host->ops->enable_sdio_irq(host, 1);
 		MORSE_SDIO_DBG(mors, "%s: enabling bus\n", __func__);
-
-		/* Make sure the card will not be powered off by runtime PM */
-		pm_runtime_get_sync(&func->dev);
 	} else {
 		host->ops->enable_sdio_irq(host, 0);
 		morse_sdio_reset_base_address(sdio);
 		sdio->enabled = false;
 		MORSE_SDIO_DBG(mors, "%s: disabling bus\n", __func__);
-
-		/* Let runtime PM know the card is powered off */
-		pm_runtime_put_sync(&func->dev);
 	}
 
 	sdio_release_host(func);
@@ -693,15 +684,11 @@ static void morse_sdio_bus_enable(struct morse *mors, bool enable)
 static int morse_sdio_reset(int reset_pin, struct sdio_func *func)
 {
 	int ret = 0;
-	struct mmc_card *card = func->card;
 
 	/* reset the adapter */
 	sdio_claim_host(func);
 	sdio_disable_func(func);
 	sdio_release_host(func);
-
-	/* Let runtime PM know the card is powered off */
-	pm_runtime_put(&card->dev);
 
 	if (reset_pin >= 0)
 		morse_hw_reset(reset_pin);
@@ -761,7 +748,8 @@ static const struct morse_bus_ops morse_sdio_ops = {
 	.config_burst_mode = morse_sdio_config_burst_mode,
 	.config_pm_flags = morse_sdio_set_pm_flags,
 	.set_irq = morse_sdio_set_irq,
-	.bulk_alignment = MORSE_SDIO_ALIGNMENT
+	.bulk_alignment = MORSE_SDIO_ALIGNMENT,
+	.support_auto_recovery = true,
 };
 
 static int morse_sdio_enable(struct morse_sdio *sdio)
@@ -840,13 +828,6 @@ static int morse_sdio_probe(struct sdio_func *func, const struct sdio_device_id 
 		goto err_exit;
 	}
 
-	ret = morse_sysfs_init(mors);
-	if (ret) {
-		MORSE_SDIO_ERR(mors, "morse_sysfs_init failed: %d\n", ret);
-		goto err_exit;
-	}
-	sysfs_init = true;
-
 	morse_hw_headless_init(mors);
 
 	sdio = (struct morse_sdio *)mors->drv_priv;
@@ -886,14 +867,21 @@ static int morse_sdio_probe(struct sdio_func *func, const struct sdio_device_id 
 	morse_claim_bus(mors);
 	ret = morse_reg32_read(mors, MORSE_REG_CHIP_ID(mors), &chip_id);
 	morse_release_bus(mors);
-	if (ret || chip_id != mors->chip_id) {
+	if (ret) {
 		MORSE_SDIO_ERR(mors, "Chip ID read failed: %d\n", ret);
+		goto err_exit;
+	}
+	if (chip_id != mors->chip_id) {
+		MORSE_SDIO_ERR(mors, "Chip ID mismatch: read 0x%04x, expected 0x%04x\n",
+			       chip_id, mors->chip_id);
+		ret = -ENODEV;
 		goto err_exit;
 	}
 	MORSE_SDIO_INFO(mors, "Morse Micro SDIO device found, chip ID=0x%04x\n", mors->chip_id);
 
 	/* setting gpio pin configs from device tree */
-	if (morse_of_probe(dev, &gpios, morse_of_match_table) < 0)
+	ret = morse_of_probe(dev, &gpios, morse_of_match_table);
+	if (ret < 0)
 		goto err_exit;
 
 	mors->cfg->gpios = gpios;
@@ -911,8 +899,20 @@ static int morse_sdio_probe(struct sdio_func *func, const struct sdio_device_id 
 		goto err_exit;
 	}
 
+	ret = morse_sysfs_init(mors);
+	if (ret) {
+		MORSE_SDIO_ERR(mors, "morse_sysfs_init failed: %d\n", ret);
+		goto err_exit;
+	}
+	sysfs_init = true;
+
 	mutex_lock(&mors->lock);
+	if (is_fno_mode()) {
+		ret = morse_fno_firmware_sync(mors, false);
+		attach = true;
+	} else {
 		ret = morse_firmware_prepare(mors, reset_hw, morse_hw_should_reattach());
+	}
 	if (!ret || ret == -EALREADY)
 		morse_hw_set_state(mors, MORSE_HW_STATE_ON);
 	mutex_unlock(&mors->lock);
@@ -969,7 +969,7 @@ static int morse_sdio_probe(struct sdio_func *func, const struct sdio_device_id 
 	if (!morse_test_mode_enabled(test_mode)) {
 		ret = morse_watchdog_init(mors);
 		if (ret) {
-			MORSE_SDIO_ERR(mors, "morse_watchdog_health_check_init failed %d\n", ret);
+			MORSE_SDIO_ERR(mors, "morse_watchdog_init failed %d\n", ret);
 			goto err_exit;
 		}
 		health_check_init_done = true;
@@ -1002,16 +1002,6 @@ static int morse_sdio_probe(struct sdio_func *func, const struct sdio_device_id 
 	}
 #endif
 
-	/* Initialize PM runtime.
-	 * Set the power auto-suspend delay. If 'delay' is negative then runtime suspends are
-	 * prevented. If 'use auto-suspend' is set, pm_runtime_get_sync may be called which
-	 * will put the device on pm_runtime_idle.
-	 **/
-	pm_runtime_set_autosuspend_delay(&func->dev, PM_RUNTIME_AUTOSUSPEND_DELAY_MS);
-	pm_runtime_use_autosuspend(&func->dev);
-	pm_runtime_enable(&func->dev);
-	pm_runtime_get_sync(&func->dev);
-
 #ifdef CONFIG_MORSE_USER_ACCESS
 	morse_uaccess = uaccess_alloc();
 	if (IS_ERR(morse_uaccess)) {
@@ -1037,6 +1027,11 @@ static int morse_sdio_probe(struct sdio_func *func, const struct sdio_device_id 
 	if (mors->firmware_flags & MORSE_FW_FLAGS_FAILSAFE_MODE)
 		dev_err(dev, "Chip started in failsafe mode\n");
 
+	/* Probe has succeeded - enable watchdog and bus auto recovery */
+	if (health_check_init_done)
+		morse_watchdog_arm(mors);
+	morse_bus_set_auto_recovery(mors, true);
+
 	return ret;
 
 err_exit:
@@ -1054,8 +1049,6 @@ err_exit:
 		morse_sdio_disable_irq(sdio);
 	if (ps_initiated)
 		morse_ps_finish(mors);
-	if (sdio_enabled)
-		morse_sdio_release(sdio);
 	if (if_initiated)
 		mors->cfg->ops->finish(mors);
 	if (mors && mors->net_wq) {
@@ -1068,6 +1061,8 @@ err_exit:
 	}
 	if (sysfs_init)
 		morse_sysfs_finish(mors);
+	if (sdio_enabled)
+		morse_sdio_release(sdio);
 	if (mors)
 		morse_mac_destroy(mors);
 
@@ -1093,6 +1088,12 @@ static void morse_sdio_remove(struct sdio_func *func)
 
 	if (mors) {
 		struct morse_sdio *sdio = (struct morse_sdio *)mors->drv_priv;
+
+		/* Disarm watchdog and disable bus auto recovery so they do not
+		 * schedule driver restart work on driver removal.
+		 */
+		morse_watchdog_disarm(mors);
+		morse_bus_set_auto_recovery(mors, false);
 
 		reset_gpio = mors->cfg->gpios.reset;
 		detach_hw = morse_hw_can_detach(mors);

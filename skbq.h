@@ -19,14 +19,37 @@
 
 struct morse;
 
+/**
+ * struct morse_skbq_group_info - Information shared by a group of SKBQs.
+ *
+ * Each member SKBQ updates these under its own lock. Readers may read them
+ * without a lock.
+ */
+struct morse_skbq_group_info {
+	/* Total number of SKBs queued across all member SKBQs */
+	atomic_t queued;
+	/* Total number of SKBs waiting on feedback from HW across all member SKBQs */
+	atomic_t waiting_on_report;
+	/* Total number of bytes stored across all member SKBQs */
+	atomic_t bytes;
+};
+
 struct morse_skbq {
-	u32 pkt_seq;		/* SKB sequence used in tx_status */
-	u16 flags;
-	u32 skbq_size;		/* current off loaded size */
+	/* Back reference to morse context struct */
+	struct morse *mors;
+	/* Lock for operating on this structure */
 	spinlock_t lock;
-	struct morse *mors;	/* mainly for debugging */
+	/* SKB sequence number used to match TX status reports from HW */
+	u32 pkt_seq;
+	/* Number of bytes stored in @skbq */
+	u32 bytes;
+	/* When set, this SKBQ is part of a group of SKBQs. Otherwise, NULL */
+	struct morse_skbq_group_info *group;
+	/* Queue of SKBs waiting on enqueue */
 	struct sk_buff_head skbq;
-	struct sk_buff_head pending;	/* packets sent pending feedback */
+	/* Queue of SKBs that have been sent to the HW but are pending feedback */
+	struct sk_buff_head pending;
+	/* Processes received SKBs on the host */
 	struct work_struct dispatch_work;
 };
 
@@ -40,9 +63,19 @@ struct morse_skbq {
  * Return: Number of SKBs purged from the queue
  */
 int morse_skbq_purge(struct morse_skbq *mq, struct sk_buff_head *skbq);
+
+/**
+ * morse_skbq_purge_unqueued() - Return TX SKBs that could not be written to the chip.
+ *
+ * The SKBs must still carry their Morse header and must not be on a Morse queue. mac80211
+ * owned SKBs are reported as dropped to mac80211, other SKBs are freed.
+ *
+ * @mors: Morse device
+ * @skbq: The local queue of failed SKBs to empty.
+ */
+void morse_skbq_purge_unqueued(struct morse *mors, struct sk_buff_head *skbq);
 void morse_skbq_purge_aged(struct morse *mors, struct morse_skbq *mq);
 u32 morse_skbq_space(struct morse_skbq *mq);
-u32 morse_skbq_size(struct morse_skbq *mq);
 int morse_skbq_deq_num_items(struct morse_skbq *mq, struct sk_buff_head *skbq, int num_items);
 struct sk_buff *morse_skbq_alloc_skb(struct morse_skbq *mq, unsigned int length);
 
@@ -60,15 +93,17 @@ void morse_skbq_set_mac80211_owned(struct sk_buff *skb, bool mac80211_owned);
  * morse_skbq_skb_tx() - Enqueue a skb to be passed to the chip on the given channel.
  * @mq: The Morse SKBQ.
  * @skb: The skb to enqueue.
- * @tx_info: Transmission parameters (copied into the skb header).
+ * @info: Per channel header information, copied into the skb header. May be NULL to zero it.
+ *        The arm of the union that is populated must match @channel.
  * @channel: The skb channel. Indicates to the chip how to treat this packet.
  *
  * The skb is always consumed by this function, even if an error occurs.
  *
  * Return: error code on failure.
  */
-int morse_skbq_skb_tx(struct morse_skbq *mq, struct sk_buff **skb,
-		      struct morse_skb_tx_info *tx_info, u8 channel);
+int morse_skbq_skb_tx(struct morse_skbq *mq, struct sk_buff **skb_orig,
+		      const union morse_skb_hdr_info *info,
+		      enum morse_skb_channel channel);
 
 int morse_skbq_put(struct morse_skbq *mq, struct sk_buff *skb);
 int morse_skbq_enq(struct morse_skbq *mq, struct sk_buff_head *skbq);
@@ -76,18 +111,12 @@ int morse_skbq_enq_prepend(struct morse_skbq *mq, struct sk_buff_head *skbq);
 int morse_skbq_tx_complete(struct morse_skbq *mq, struct sk_buff_head *skbq);
 struct sk_buff *morse_skbq_tx_pending(struct morse_skbq *mq);
 void morse_skbq_show(const struct morse_skbq *mq, struct seq_file *file);
-void morse_skbq_init(struct morse *mors, struct morse_skbq *mq, u16 flags);
+void morse_skbq_init(struct morse *mors, struct morse_skbq *mq,
+		     struct morse_skbq_group_info *group);
 void morse_skbq_finish(struct morse_skbq *mq);
 void morse_skb_remove_hdr_after_sent_to_chip(struct sk_buff *skb);
 
 void morse_skbq_mon_dump(struct morse *mors, struct seq_file *file);
-
-/**
- * @brief Set the max SKB TX queue length.
- *
- * @new_max_txq_len Modified max skb TX queue length.
- */
-void morse_set_max_skb_txq_len(int new_max_txq_len);
 
 /**
  * morse_skbq_cmd_finish() - Complete a command SKB: unlink from pending and free.
@@ -121,31 +150,6 @@ int morse_skbq_tx_flush(struct morse_skbq *mq);
 int morse_skbq_check_for_stale_tx(struct morse *mors, struct morse_skbq *mq);
 
 /**
- * @brief Stop the mac80211 TX data Qs.
- *
- * @param mors Morse context
- */
-void morse_skbq_stop_tx_queues(struct morse *mors);
-
-/**
- * @brief Wake the mac80211 TX data Qs.
- *
- * @param mors
- */
-void morse_skbq_may_wake_tx_queues(struct morse *mors);
-
-/**
- * @brief Return the number of SKBs that are buffered
- *        and ready to be TXd. For MQs that are 'halted',
- *        this function will return 0.
- *
- * @param mq SKB queue.
- *
- * @return number of tx ready SKBs
- */
-u32 morse_skbq_count_tx_ready(struct morse_skbq *mq);
-
-/**
  * @brief Return the number of SKBs that are buffered.
  *
  * @param mq SKB queue.
@@ -162,22 +166,6 @@ u32 morse_skbq_count(struct morse_skbq *mq);
  * Return: Number of skbs pending (awaiting tx status) in the queue.
  */
 u32 morse_skbq_pending_count(struct morse_skbq *mq);
-
-/**
- * @brief Pause the DATA Qs. This can only be called from the same context
- *        that could wake the Qs (i.e. ChipWQ).
- *
- * @param mors Morse context
- */
-void morse_skbq_data_traffic_pause(struct morse *mors);
-
-/**
- * @brief Resume/Un-pause the DATA Qs. This can only be called from the
- *        same context that could pause the Qs (i.e. ChipWQ).
- *
- * @param mors Morse context
- */
-void morse_skbq_data_traffic_resume(struct morse *mors);
 
 /**
  * @brief Verify checksum for the SKB to catch SDIO bus read errors.

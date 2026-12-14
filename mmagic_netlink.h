@@ -1,0 +1,28 @@
+#ifndef _MORSE_MMAGIC_NETLINK_H_
+#define _MORSE_MMAGIC_NETLINK_H_
+
+/**
+ *  Copyright 2026 Morse Micro
+ */
+
+#define	MORSE_MMAGIC_GENL_NAME		"morse_mmagic"
+#define MORSE_MMAGIC_GENL_VERSION	(1)
+#define MORSE_MMAGIC_MC_GRP_NAME	"event"
+
+enum morse_mmagic_attrs {
+	MORSE_MMAGIC_A_UNSPEC = 0,
+	MORSE_MMAGIC_A_MSG,
+	__MORSE_MMAGIC_A_MAX,
+};
+
+#define MORSE_MMAGIC_A_MAX	(__MORSE_MMAGIC_A_MAX - 1)
+
+enum morse_mmagic_cmds {
+	MORSE_MMAGIC_CMD_UNSPEC = 0,
+	MORSE_MMAGIC_CMD_PASSTHROUGH,
+	__MORSE_MMAGIC_CMD_MAX,
+};
+
+#define MORSE_MMAGIC_CMD_MAX	(__MORSE_MMAGIC_CMD_MAX - 1)
+
+#endif /* !_MORSE_MMAGIC_NETLINK_H_ */

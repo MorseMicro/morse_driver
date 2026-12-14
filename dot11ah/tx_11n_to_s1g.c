@@ -235,7 +235,7 @@ static int morse_dot11ah_insert_country_ie(struct dot11ah_ies_mask *ies_mask,
 
 	memset(&country_ie, 0, sizeof(country_ie));
 
-	regdom = morse_reg_alpha_lookup(region, morse_dot11ah_get_channelization_scheme());
+	regdom = morse_reg_domain_lookup(region, morse_dot11ah_get_channelization_scheme());
 	if (!regdom)
 		return 0;
 
@@ -881,7 +881,9 @@ static void morse_dot11ah_beacon_to_s1g(struct ieee80211_vif *vif,
 		.op_bw_mhz = mors_vif->custom_configs->channel_info.op_bw_mhz,
 		.pri_bw_mhz = mors_vif->custom_configs->channel_info.pri_bw_mhz,
 		.pri_1mhz_chan_idx = mors_vif->custom_configs->channel_info.pri_1mhz_chan_idx,
-		.s1g_operating_class = mors_vif->custom_configs->channel_info.s1g_operating_class
+		.s1g_operating_class = mors_vif->custom_configs->channel_info.s1g_operating_class,
+		.prim_global_op_class =
+			mors_vif->custom_configs->channel_info.pri_global_operating_class
 	};
 
 	/* An atomic allocation is required as this function can be called from
@@ -946,16 +948,6 @@ static void morse_dot11ah_beacon_to_s1g(struct ieee80211_vif *vif,
 			morse_dot11_clear_eid_from_ies_mask(ies_mask, WLAN_EID_SSID);
 		}
 	} else {
-		struct morse_channel_info *chan_info = &mors_vif->custom_configs->channel_info;
-		struct s1g_operation_parameters s1g_oper_params = {
-			.chan_centre_freq_num = morse_dot11ah_freq_khz_bw_mhz_to_chan(HZ_TO_KHZ
-					(chan_info->op_chan_freq_hz),
-					chan_info->op_bw_mhz),
-			.op_bw_mhz = chan_info->op_bw_mhz,
-			.pri_bw_mhz = chan_info->pri_bw_mhz,
-			.pri_1mhz_chan_idx = chan_info->pri_1mhz_chan_idx,
-			.s1g_operating_class = chan_info->s1g_operating_class
-		};
 		u64 now_usecs = jiffies_to_usecs((get_jiffies_64() - mors_vif->epoch));
 
 		morse_dot11ah_insert_s1g_compatibility(ies_mask,
@@ -982,6 +974,10 @@ static void morse_dot11ah_beacon_to_s1g(struct ieee80211_vif *vif,
 
 	/* Clear Country IE from beacon, if it's inserted by hostapd conf with 11d = 1 */
 	morse_dot11_clear_eid_from_ies_mask(ies_mask, WLAN_EID_COUNTRY);
+
+	/* Re-insert a driver-built S1G Country IE, if enabled */
+	if (!short_beacon && morse_vif_to_morse(mors_vif)->beacon_country_ie)
+		morse_dot11ah_insert_country_ie(ies_mask, &s1g_oper_params);
 
 	/* Detect the change in beacon IEs and update the change seq number.
 	 * Add mode check as beacon change sequence is not applicable for adhoc mode

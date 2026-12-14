@@ -234,8 +234,10 @@ int morse_cmd_process_bss_stats_conf(struct morse *mors, struct morse_vif *mors_
  *
  * @mors: Global Morse structure
  * @mors_vif: Morse VIF
+ * @mors_vif_conf: Persistent config of the VIF
  */
-void morse_bss_stats_reconfig(struct morse *mors, struct morse_vif *mors_vif);
+void morse_bss_stats_reconfig(struct morse *mors, struct morse_vif *mors_vif,
+			      const struct morse_persistent_vif_configs *mors_vif_conf);
 
 /**
  * morse_bss_stats_pause() - Pause BSS Stats module, if it's enabled

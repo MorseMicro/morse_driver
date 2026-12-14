@@ -10,6 +10,7 @@
 #include <linux/skbuff.h>
 
 #include "morse.h"
+#include "debug.h"
 
 /**
  * struct morse_bus_ops - bus callback operations.
@@ -18,6 +19,7 @@
  * @morse_dm_read: direct memory read.
  * @morse_req32_write: word memory write.
  * @morse_reg32_read: word memory read.
+ * @support_auto_recovery: whether auto recovery is supported.
  *
  * This structure provides an abstract interface towards the
  * bus specific driver. For control messages to common driver
@@ -39,6 +41,7 @@ struct morse_bus_ops {
 	void (*set_irq)(struct morse *mors, bool enable);
 	void (*release)(struct morse *mors);
 	unsigned int bulk_alignment;
+	bool support_auto_recovery;
 };
 
 /** Default TX alignment for bus's which don't care.
@@ -46,46 +49,51 @@ struct morse_bus_ops {
  */
 #define MORSE_DEFAULT_BULK_ALIGNMENT	(2)
 
-static inline int morse_dm_write(struct morse *mors, u32 addr, const u8 *data, int len)
-{
-	int ret = mors->bus_ops->request_mem_access(mors, addr, len);
+/**
+ * morse_dm_write() - Direct memory write to the chip.
+ *
+ * @mors: morse chip instance
+ * @addr: chip address to write to
+ * @data: buffer to write from
+ * @len: number of bytes to write
+ *
+ * Return: 0 on success, else error code.
+ */
+int morse_dm_write(struct morse *mors, u32 addr, const u8 *data, int len);
 
-	if (ret)
-		return ret;
+/**
+ * morse_dm_read() - Direct memory read from the chip.
+ *
+ * @mors: morse chip instance
+ * @addr: chip address to read from
+ * @data: buffer to read into
+ * @len: number of bytes to read
+ *
+ * Return: 0 on success, else error code.
+ */
+int morse_dm_read(struct morse *mors, u32 addr, u8 *data, int len);
 
-	return mors->bus_ops->dm_write(mors, addr, data, len);
-}
+/**
+ * morse_reg32_write() - Write a 32-bit word to a chip register.
+ *
+ * @mors: morse chip instance
+ * @addr: chip address to write to
+ * @data: value to write
+ *
+ * Return: 0 on success, else error code.
+ */
+int morse_reg32_write(struct morse *mors, u32 addr, u32 data);
 
-/* morse_dm_read - len must be rounded up to the nearest 4-byte boundary */
-static inline int morse_dm_read(struct morse *mors, u32 addr, u8 *data, int len)
-{
-	int ret = mors->bus_ops->request_mem_access(mors, addr, len);
-
-	if (ret)
-		return ret;
-
-	return mors->bus_ops->dm_read(mors, addr, data, len);
-}
-
-static inline int morse_reg32_write(struct morse *mors, u32 addr, u32 data)
-{
-	int ret = mors->bus_ops->request_mem_access(mors, addr, 4);
-
-	if (ret)
-		return ret;
-
-	return mors->bus_ops->reg32_write(mors, addr, data);
-}
-
-static inline int morse_reg32_read(struct morse *mors, u32 addr, u32 *data)
-{
-	int ret = mors->bus_ops->request_mem_access(mors, addr, 4);
-
-	if (ret)
-		return ret;
-
-	return mors->bus_ops->reg32_read(mors, addr, data);
-}
+/**
+ * morse_reg32_read() - Read a 32-bit word from a chip register.
+ *
+ * @mors: morse chip instance
+ * @addr: chip address to read from
+ * @data: filled with the value read
+ *
+ * Return: 0 on success, else error code.
+ */
+int morse_reg32_read(struct morse *mors, u32 addr, u32 *data);
 
 static inline void morse_set_bus_enable(struct morse *mors, bool enable)
 {
@@ -128,5 +136,20 @@ enum morse_host_bus_type {
 	MORSE_HOST_BUS_TYPE_SPI,
 	MORSE_HOST_BUS_TYPE_USB,
 };
+
+/**
+ * morse_bus_set_auto_recovery() - Enable or disable bus auto recovery.
+ * @mors: Global morse struct
+ * @enable: Flag for enabling or disabling
+ */
+void morse_bus_set_auto_recovery(struct morse *mors, bool enable);
+
+/**
+ * morse_bus_get_auto_recovery - Get auto recovery state.
+ * @mors: Global morse struct
+ *
+ * Return: True when auto recovery is enabled
+ */
+bool morse_bus_get_auto_recovery(struct morse *mors);
 
 #endif /* !_MORSE_BUS_H_ */

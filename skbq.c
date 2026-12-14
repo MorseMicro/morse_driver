@@ -15,6 +15,7 @@
 #include "morse.h"
 #include "debug.h"
 #include "skbq.h"
+#include "fno.h"
 #include "mac.h"
 #include "command.h"
 #include "skb_header.h"
@@ -22,16 +23,6 @@
 #include "wiphy.h"
 #include "bus.h"
 #include "trace.h"
-#include "ps.h"
-
-/* Enable/Disable avoid buffer bloating */
-static uint max_txq_len __read_mostly = 32;
-module_param(max_txq_len, uint, 0644);
-MODULE_PARM_DESC(max_txq_len, "Maximum number of queued TX packets");
-
-static uint skbq_refill_margin __read_mostly = 8;
-module_param(skbq_refill_margin, uint, 0644);
-MODULE_PARM_DESC(skbq_refill_margin, "Refill margin below max_txq_len");
 
 static u32 tx_queued_lifetime_ms __read_mostly = (1000);
 module_param(tx_queued_lifetime_ms, uint, 0644);
@@ -178,37 +169,9 @@ morse_skb_tx_status_to_tx_control(struct morse *mors, struct sk_buff *skb,
 }
 #endif /* CONFIG_MORSE_RC */
 
-void morse_set_max_skb_txq_len(int new_max_txq_len)
-{
-	/* Max skb TX queue length is already higher than updated value. */
-	if (max_txq_len > new_max_txq_len)
-		return;
-
-	max_txq_len = new_max_txq_len;
-}
-
-static inline u32 __morse_skbq_size(const struct morse_skbq *mq)
-{
-	return mq->skbq_size;
-}
-
 static inline u32 __morse_skbq_space(const struct morse_skbq *mq)
 {
-	return MORSE_SKBQ_SIZE - __morse_skbq_size(mq);
-}
-
-static inline bool __morse_skbq_over_threshold(struct morse_skbq *mq)
-{
-	return max_txq_len ? (mq->skbq.qlen >= max_txq_len) : (__morse_skbq_space(mq) <= 2 * 1024);
-}
-
-static inline bool __morse_skbq_under_threshold(struct morse_skbq *mq)
-{
-	WARN_ON_ONCE(max_txq_len && skbq_refill_margin >= max_txq_len);
-
-	return max_txq_len ?
-	    (mq->skbq.qlen < (max_txq_len - skbq_refill_margin)) :
-	    (__morse_skbq_space(mq) >= (5 * 1024));
+	return MORSE_SKBQ_SIZE - mq->bytes;
 }
 
 static bool morse_tx_channel_reports_to_mac80211(enum morse_skb_channel channel)
@@ -241,6 +204,39 @@ static void morse_tx_complete_or_free(struct morse *mors, struct sk_buff *skb,
 	ieee80211_free_txskb(mors->hw, skb);
 }
 
+static void __morse_skbq_update_group(struct morse_skbq *mq,
+				      struct sk_buff_head *queue,
+				      struct sk_buff *skb,
+				      bool is_put)
+{
+	int count = 0;
+	int bytes = 0;
+
+	if (!mq || !mq->group)
+		return;
+
+	if (queue == &mq->skbq) {
+		if (is_put) {
+			count = atomic_inc_return(&mq->group->queued);
+			bytes = atomic_add_return(skb->len, &mq->group->bytes);
+		} else {
+			count = atomic_dec_return(&mq->group->queued);
+			bytes = atomic_sub_return(skb->len, &mq->group->bytes);
+		}
+	} else if (queue == &mq->pending) {
+		if (is_put)
+			count = atomic_inc_return(&mq->group->waiting_on_report);
+		else
+			count = atomic_dec_return(&mq->group->waiting_on_report);
+	} else {
+		/* This queue does not belong to mq */
+		MORSE_WARN_ON_ONCE(FEATURE_ID_SKB, 1);
+	}
+
+	MORSE_WARN_ON_ONCE(FEATURE_ID_SKB, count < 0);
+	MORSE_WARN_ON_ONCE(FEATURE_ID_SKB, bytes < 0);
+}
+
 /**
  * morse_flush_txskb() - Flush a Tx SKB from a morse queue
  * @mors: Morse device
@@ -262,11 +258,12 @@ static void __morse_skbq_unlink(struct morse_skbq *mq, struct sk_buff_head *queu
 {
 	/* Keep track of the size of the Tx queue, but not the pending queue */
 	if (queue == &mq->skbq) {
-		MORSE_WARN_ON(FEATURE_ID_SKB, skb->len > mq->skbq_size);
-		mq->skbq_size -= min(skb->len, mq->skbq_size);
+		MORSE_WARN_ON(FEATURE_ID_SKB, skb->len > mq->bytes);
+		mq->bytes -= min(skb->len, mq->bytes);
 	}
 
 	__skb_unlink(skb, queue);
+	__morse_skbq_update_group(mq, queue, skb, false);
 }
 
 /*
@@ -280,10 +277,10 @@ static int __morse_skbq_put(struct morse_skbq *mq, struct sk_buff_head *queue,
 	if (queue == &mq->skbq) {
 		if (skb->len > __morse_skbq_space(mq)) {
 			MORSE_SKB_INFO(mq->mors, "Morse SKBQ out of memory %d:%d:%d\n",
-				       skb->len, __morse_skbq_space(mq), mq->skbq_size);
+				       skb->len, __morse_skbq_space(mq), mq->bytes);
 			return -ENOMEM;
 		}
-		mq->skbq_size += skb->len;
+		mq->bytes += skb->len;
 	}
 
 	if (queue_before)
@@ -293,6 +290,7 @@ static int __morse_skbq_put(struct morse_skbq *mq, struct sk_buff_head *queue,
 	else
 		__skb_queue_tail(queue, skb);
 
+	__morse_skbq_update_group(mq, queue, skb, true);
 	return 0;
 }
 
@@ -300,9 +298,9 @@ static __le32 __morse_skbq_set_pkt_id(struct morse_skbq *mq, struct sk_buff *skb
 {
 	struct morse_buff_skb_header *hdr = (struct morse_buff_skb_header *)skb->data;
 
-	hdr->tx_info.pkt_id = cpu_to_le32(mq->pkt_seq++);
+	hdr->u.tx_info.pkt_id = cpu_to_le32(mq->pkt_seq++);
 
-	return hdr->tx_info.pkt_id;
+	return hdr->u.tx_info.pkt_id;
 }
 
 static struct morse_skbq *__morse_skbq_match_tx_status_to_skbq(struct morse *mors,
@@ -310,26 +308,13 @@ static struct morse_skbq *__morse_skbq_match_tx_status_to_skbq(struct morse *mor
 {
 	struct morse_skbq *mq = NULL;
 
-	switch (tx_sts->channel) {
-	case MORSE_SKB_CHAN_DATA:
-	case MORSE_SKB_CHAN_DATA_NOACK:
-	case MORSE_SKB_CHAN_WIPHY:
-	case MORSE_SKB_CHAN_LOOPBACK:{
-			int aci = dot11_tid_to_ac(tx_sts->tid);
+	/* Commands complete via a response, never a TX status */
+	if (tx_sts->channel != MORSE_SKB_CHAN_COMMAND)
+		mq = morse_chip_if_tx_q(mors, tx_sts->channel, dot11_tid_to_ac(tx_sts->tid));
 
-			mq = mors->cfg->ops->skbq_tc_q_from_aci(mors, aci);
-			break;
-		}
-	case MORSE_SKB_CHAN_MGMT:
-		mq = mors->cfg->ops->skbq_mgmt_tc_q(mors);
-		break;
-	case MORSE_SKB_CHAN_BEACON:
-		mq = mors->cfg->ops->skbq_bcn_tc_q(mors);
-		break;
-	default:
+	if (!mq && mors->chip_if)
 		MORSE_SKB_ERR(mors, "unexpected channel on reported tx status [%d]\n",
 			      tx_sts->channel);
-	}
 
 	return mq;
 }
@@ -360,40 +345,48 @@ static void morse_skbq_tx_finish_fullmac(struct morse_skbq *mq, struct sk_buff *
 static void insert_pending_skb_to_skbq(struct morse_skbq *mq,
 				       struct sk_buff *skb, __le32 insertion_id)
 {
+	int ret;
 	struct sk_buff *pfirst, *pnext;
+	struct sk_buff *queue_before = NULL;
 	struct morse_buff_skb_header *mhdr;
 	struct sk_buff *tail = skb_peek_tail(&mq->skbq);
 
 	/* Remove it from the pending list */
 	__morse_skbq_unlink(mq, &mq->pending, skb);
 
-	if (!tail) {
-		/* List is empty */
-		__morse_skbq_put(mq, &mq->skbq, skb, false, NULL);
-		return;
-	}
+	if (!tail)
+		goto put; /* List is empty */
 
 	/* Check if it should just be inserted on to the end */
 	mhdr = (struct morse_buff_skb_header *)tail->data;
-	MORSE_WARN_ON(FEATURE_ID_SKB, insertion_id == mhdr->tx_info.pkt_id);
-	if (le32_to_cpu(insertion_id) >= le32_to_cpu(mhdr->tx_info.pkt_id)) {
-		__morse_skbq_put(mq, &mq->skbq, skb, false, NULL);
-		return;
-	}
+	MORSE_WARN_ON(FEATURE_ID_SKB, insertion_id == mhdr->u.tx_info.pkt_id);
+	if (le32_to_cpu(insertion_id) >= le32_to_cpu(mhdr->u.tx_info.pkt_id))
+		goto put;
 
 	/* Otherwise, re-insert to correct spot in skbq */
 	skb_queue_walk_safe(&mq->skbq, pfirst, pnext) {
 		mhdr = (struct morse_buff_skb_header *)pfirst->data;
 
-		MORSE_WARN_ON(FEATURE_ID_SKB, insertion_id == mhdr->tx_info.pkt_id);
-		if (le32_to_cpu(insertion_id) <= le32_to_cpu(mhdr->tx_info.pkt_id)) {
-			__morse_skbq_put(mq, &mq->skbq, skb, false, pfirst);
-			return;
+		MORSE_WARN_ON(FEATURE_ID_SKB, insertion_id == mhdr->u.tx_info.pkt_id);
+		if (le32_to_cpu(insertion_id) <= le32_to_cpu(mhdr->u.tx_info.pkt_id)) {
+			queue_before = pfirst;
+			goto put;
 		}
 	}
 
 	/* Shouldn't get to here */
 	MORSE_WARN_ON_ONCE(FEATURE_ID_DEFAULT, 1);
+	goto drop;
+
+put:
+	ret = __morse_skbq_put(mq, &mq->skbq, skb, false, queue_before);
+	if (ret == 0)
+		return;
+
+drop:
+	/* The SKB is on no list now. Report it as dropped so it is not lost. */
+	morse_flush_txskb(mq->mors, skb);
+	mq->mors->debug.page_stats.tx_status_dropped++;
 }
 
 static void morse_skbq_sta_eosp(struct morse *mors, struct sk_buff *skb)
@@ -404,7 +397,7 @@ static void morse_skbq_sta_eosp(struct morse *mors, struct sk_buff *skb)
 
 	vif = (txi->control.vif) ? txi->control.vif :
 	    morse_get_vif_from_vif_id(mors, MORSE_TX_CONF_FLAGS_VIF_ID_GET
-				      (le32_to_cpu(hdr->tx_info.flags)));
+				      (le32_to_cpu(hdr->u.tx_info.flags)));
 	morse_skb_remove_hdr_after_sent_to_chip(skb);
 
 	/* If this frame is the last frame in a PS-Poll or u-APSD SP,
@@ -429,7 +422,7 @@ static void __skbq_drop_pending_skb(struct morse_skbq *mq, struct sk_buff *skb)
 {
 	struct morse_buff_skb_header *hdr = (struct morse_buff_skb_header *)skb->data;
 
-	trace_skbq_drop_pending_skb(hdr->channel, le32_to_cpu(hdr->tx_info.pkt_id));
+	trace_skbq_drop_pending_skb(hdr->channel, le32_to_cpu(hdr->u.tx_info.pkt_id));
 	__morse_skbq_unlink(mq, &mq->pending, skb);
 
 	if (is_fullmac_mode()) {
@@ -437,7 +430,7 @@ static void __skbq_drop_pending_skb(struct morse_skbq *mq, struct sk_buff *skb)
 		struct wireless_dev *wdev = &mors_vif->wdev;
 
 		if (hdr->channel == MORSE_SKB_CHAN_MGMT) {
-			u32 cookie = le32_to_cpu(hdr->tx_info.pkt_id);
+			u32 cookie = le32_to_cpu(hdr->u.tx_info.pkt_id);
 
 			cfg80211_mgmt_tx_status(wdev, cookie, skb->data, skb->len,
 						false, GFP_KERNEL);
@@ -462,6 +455,11 @@ static bool tx_skb_is_ps_filtered(struct morse_skbq *mq, struct sk_buff *skb,
 
 	if (is_fullmac_mode()) {
 		supports_ps_filter = morse_wiphy_get_sta_vif(mq->mors)->supports_ps_filter;
+	} else if (is_fno_mode()) {
+		/* FNO has no mac80211 vif of its own, but the chip is always in STA role,
+		 * which always supports PS filtering.
+		 */
+		supports_ps_filter = true;
 	} else {
 		struct ieee80211_tx_info *txi = IEEE80211_SKB_CB(skb);
 		struct morse_vif *mors_vif;
@@ -485,7 +483,6 @@ static bool tx_skb_is_ps_filtered(struct morse_skbq *mq, struct sk_buff *skb,
 		return false;
 
 	MORSE_WARN_ON_ONCE(FEATURE_ID_DEFAULT, tx_sts->channel != MORSE_SKB_CHAN_DATA);
-	MORSE_WARN_ON_ONCE(FEATURE_ID_DEFAULT, !(mq->flags & MORSE_CHIP_IF_FLAGS_DATA));
 
 	/* In STA mode, the driver re-buffers internally as mac80211 does not
 	 * support this.
@@ -552,13 +549,11 @@ static void morse_skbq_tx_status_process(struct morse *mors, struct sk_buff *skb
 		spin_unlock_bh(&mq->lock);
 		if (is_fullmac_mode())
 			morse_skbq_tx_finish_fullmac(mq, tx_skb, tx_sts);
+		else if (is_fno_mode())
+			/*In FNO it's MORSE_SKB_CHAN_WIPHY, so we can just drop it here.*/
+			morse_mac_skb_free(mq->mors, tx_skb);
 		else
 			morse_skbq_tx_finish(mq, tx_skb, tx_sts);
-	}
-
-	if (mors->cfg->ops->skbq_get_tx_buffered_count(mors) == 0) {
-		/* Evaluate ps to check if it was gated on a stale tx status */
-		morse_ps_queue_eval(mors);
 	}
 }
 
@@ -593,6 +588,7 @@ static void morse_skbq_dispatch_work(struct work_struct *dispatch_work)
 	struct morse_buff_skb_header *hdr;
 	struct sk_buff_head skbq;
 	struct sk_buff *pfirst, *pnext;
+	bool tx_sts_seen __maybe_unused = false;
 	u8 channel;
 
 	__skb_queue_head_init(&skbq);
@@ -613,27 +609,40 @@ static void morse_skbq_dispatch_work(struct work_struct *dispatch_work)
 			morse_cmd_resp_process(mors, pfirst);
 			break;
 		case MORSE_SKB_CHAN_TX_STATUS:
+			tx_sts_seen = true;
 			morse_skbq_tx_status_process(mors, pfirst);
 			fallthrough;
 		case MORSE_SKB_CHAN_LOOPBACK:
 			dev_kfree_skb_any(pfirst);
 			break;
 		case MORSE_SKB_CHAN_WIPHY:
+			if (is_fno_mode()) {
+				morse_fno_data_rx(mors, pfirst);
+				break;
+			}
 			morse_wiphy_rx(mors, pfirst);
+			break;
+		case MORSE_SKB_CHAN_MMAGIC:
+			morse_fno_mmagic_rx(mors, pfirst);
 			break;
 		case MORSE_SKB_CHAN_MGMT:
 			if (is_fullmac_mode()) {
-				morse_wiphy_rx_mgmt(mors, pfirst, &hdr->rx_status);
+				morse_wiphy_rx_mgmt(mors, pfirst, &hdr->u.rx_status);
 				break;
 			}
 			fallthrough;
 		default:
-			morse_mac_skb_recv(mors, pfirst, &hdr->rx_status);
+			morse_mac_skb_recv(mors, pfirst, &hdr->u.rx_status);
 			break;
 		}
 
 		trace_rx_processed(channel);
 	}
+
+#ifdef MORSE_AQL_SUPPORTED
+	if (tx_sts_seen)
+		morse_chip_if_may_wake_tx_queues(mors);
+#endif
 
 	/* Check if more RX was queued since the initial dequeue and processing of mq */
 	if (morse_skbq_nonempty(mq))
@@ -719,24 +728,33 @@ void morse_skbq_purge_aged(struct morse *mors, struct morse_skbq *mq)
 	mors->debug.page_stats.tx_aged_out += dropped;
 }
 
+void morse_skbq_purge_unqueued(struct morse *mors, struct sk_buff_head *skbq)
+{
+	struct sk_buff *skb;
+
+	while ((skb = __skb_dequeue(skbq)))
+		morse_flush_txskb(mors, skb);
+}
+
 int morse_skbq_purge(struct morse_skbq *mq, struct sk_buff_head *skbq)
 {
 	struct sk_buff *skb;
 	int cnt = 0;
 
-	if (mq)
+	if (mq) {
 		spin_lock_bh(&mq->lock);
-
-	while ((skb = __skb_dequeue(skbq))) {
-		cnt++;
-		if (mq)
+		while ((skb = skb_peek(skbq))) {
+			__morse_skbq_unlink(mq, skbq, skb);
 			morse_flush_txskb(mq->mors, skb);
-		else
-			dev_kfree_skb_any(skb);
-	}
-
-	if (mq)
+			cnt++;
+		}
 		spin_unlock_bh(&mq->lock);
+	} else {
+		while ((skb = __skb_dequeue(skbq))) {
+			dev_kfree_skb_any(skb);
+			cnt++;
+		}
+	}
 
 	return cnt;
 }
@@ -806,45 +824,12 @@ int morse_skbq_enq_prepend(struct morse_skbq *mq, struct sk_buff_head *skbq)
 void morse_skbq_show(const struct morse_skbq *mq, struct seq_file *file)
 {
 	seq_printf(file, "pkts:%d skbq:%d pending:%d\n",
-		   mq->skbq.qlen, mq->skbq_size, mq->pending.qlen);
-}
-
-/*
- * Wake all Tx queues if all queues are below threshold
- */
-void morse_skbq_may_wake_tx_queues(struct morse *mors)
-{
-	int queue;
-	struct morse_skbq *qs;
-	int num_qs;
-	bool could_wake;
-
-	could_wake = true;
-	mors->cfg->ops->skbq_get_tx_qs(mors, &qs, &num_qs);
-	for (queue = 0; queue < num_qs; queue++) {
-		struct morse_skbq *mq = &qs[queue];
-
-		if (!could_wake)
-			break;
-
-		spin_lock_bh(&mq->lock);
-		could_wake &= (__morse_skbq_under_threshold(mq));
-		spin_unlock_bh(&mq->lock);
-	}
-
-	if (!could_wake)
-		return;
-
-	if (is_fullmac_mode())
-		morse_wiphy_wake_tx_queues(mors);
-	else
-		morse_mac_wake_tx_queues(mors);
+		   mq->skbq.qlen, mq->bytes, mq->pending.qlen);
 }
 
 static int morse_skbq_tx(struct morse_skbq *mq, struct sk_buff *skb, u8 channel)
 {
 	struct morse *mors = mq->mors;
-	bool mq_over_threshold;
 	__le32 pkt_id;
 	int rc;
 
@@ -865,15 +850,7 @@ static int morse_skbq_tx(struct morse_skbq *mq, struct sk_buff *skb, u8 channel)
 	pkt_id = __morse_skbq_set_pkt_id(mq, skb);
 	trace_skbq_new_tx(channel, le32_to_cpu(pkt_id));
 	(void)pkt_id;
-
-	mq_over_threshold = __morse_skbq_over_threshold(mq);
 	spin_unlock_bh(&mq->lock);
-
-	/* For data packets stop queues */
-	if (channel == MORSE_SKB_CHAN_DATA && mq_over_threshold)
-		morse_mac_stop_tx_queues(mors);
-	if (channel == MORSE_SKB_CHAN_WIPHY && mq_over_threshold)
-		morse_wiphy_stop_tx_queues(mors);
 
 #ifdef CONFIG_MORSE_IPMON
 	{
@@ -905,6 +882,8 @@ static int morse_skbq_tx(struct morse_skbq *mq, struct sk_buff *skb, u8 channel)
 		set_bit(MORSE_TX_BEACON_PEND, &mors->chip_if->event_flags);
 		queue_work(mors->chip_wq, &mors->chip_if_work);
 		break;
+	/* MMAGIC replaces host commands in FNO mode */
+	case MORSE_SKB_CHAN_MMAGIC:
 	case MORSE_SKB_CHAN_COMMAND:
 		set_bit(MORSE_TX_COMMAND_PEND, &mors->chip_if->event_flags);
 		queue_work(mors->chip_wq, &mors->chip_if_work);
@@ -1002,7 +981,7 @@ int morse_skbq_tx_complete(struct morse_skbq *mq, struct sk_buff_head *skbq)
 		__skb_unlink(pfirst, skbq);
 		hdr = (struct morse_buff_skb_header *)pfirst->data;
 		channel = hdr->channel;
-		pkt_id = hdr->tx_info.pkt_id;
+		pkt_id = hdr->u.tx_info.pkt_id;
 
 		trace_skbq_tx_complete(channel, le32_to_cpu(pkt_id));
 		(void)pkt_id;
@@ -1011,6 +990,9 @@ int morse_skbq_tx_complete(struct morse_skbq *mq, struct sk_buff_head *skbq)
 		 * just free them, otherwise queue and wait for response.
 		 */
 		switch (channel) {
+		case MORSE_SKB_CHAN_MMAGIC:
+			dev_kfree_skb_any(pfirst);
+			break;
 		case MORSE_SKB_CHAN_BEACON:
 			if (fw_reports_bcn_tx_status) {
 				__skbq_tx_move_to_pending(mq, pfirst);
@@ -1032,7 +1014,7 @@ int morse_skbq_tx_complete(struct morse_skbq *mq, struct sk_buff_head *skbq)
 			}
 			fallthrough;
 		default:
-			if (le32_to_cpu(hdr->tx_info.flags) & MORSE_TX_STATUS_FLAGS_NO_REPORT) {
+			if (le32_to_cpu(hdr->u.tx_info.flags) & MORSE_TX_STATUS_FLAGS_NO_REPORT) {
 				dev_kfree_skb_any(pfirst);
 			} else {
 				/* SKB has been given to the chip. Store the time and queue
@@ -1093,17 +1075,17 @@ static struct sk_buff *__skbq_get_pending_by_id(struct morse *mors,
 		struct morse_buff_skb_header *hdr;
 
 		hdr = (struct morse_buff_skb_header *)pfirst->data;
-		if (le32_to_cpu(hdr->tx_info.pkt_id) == pkt_id) {
+		if (le32_to_cpu(hdr->u.tx_info.pkt_id) == pkt_id) {
 			ret = pfirst;
 			break;
 
-		} else if (le32_to_cpu(hdr->tx_info.pkt_id) < pkt_id &&
+		} else if (le32_to_cpu(hdr->u.tx_info.pkt_id) < pkt_id &&
 					__has_pending_tx_skb_timed_out(pfirst)) {
 			MORSE_SKB_DBG(mors,
 				      "%s: pending TX SKB timed out [id:%d,chan:%d] (curr:%d)\n",
-				      __func__, hdr->tx_info.pkt_id, hdr->channel, pkt_id);
+				      __func__, hdr->u.tx_info.pkt_id, hdr->channel, pkt_id);
 			trace_skbq_drop_stale_tx_status(hdr->channel,
-							le32_to_cpu(hdr->tx_info.pkt_id));
+							le32_to_cpu(hdr->u.tx_info.pkt_id));
 
 			__skbq_drop_pending_skb(mq, pfirst);
 			mq->mors->debug.page_stats.tx_status_flushed++;
@@ -1129,9 +1111,9 @@ int morse_skbq_check_for_stale_tx(struct morse *mors, struct morse_skbq *mq)
 
 		if (__has_pending_tx_skb_timed_out(pfirst)) {
 			MORSE_SKB_DBG(mors, "%s: TX SKB timed out [id:%d,chan:%d]\n",
-				      __func__, hdr->tx_info.pkt_id, hdr->channel);
+				      __func__, hdr->u.tx_info.pkt_id, hdr->channel);
 			trace_skbq_drop_stale_tx_status(hdr->channel,
-							le32_to_cpu(hdr->tx_info.pkt_id));
+							le32_to_cpu(hdr->u.tx_info.pkt_id));
 
 			__skbq_drop_pending_skb(mq, pfirst);
 			mq->mors->debug.page_stats.tx_status_flushed++;
@@ -1432,40 +1414,27 @@ int morse_skbq_tx_flush(struct morse_skbq *mq)
 	return cnt;
 }
 
-void morse_skbq_init(struct morse *mors, struct morse_skbq *mq, u16 flags)
+void morse_skbq_init(struct morse *mors, struct morse_skbq *mq, struct morse_skbq_group_info *group)
 {
 	spin_lock_init(&mq->lock);
 	__skb_queue_head_init(&mq->skbq);
 	__skb_queue_head_init(&mq->pending);
 	mq->mors = mors;
-	mq->skbq_size = 0;
-	mq->flags = flags;
+	mq->bytes = 0;
 	mq->pkt_seq = 0;
-	if (flags & MORSE_CHIP_IF_FLAGS_DIR_TO_HOST)
-		INIT_WORK(&mq->dispatch_work, morse_skbq_dispatch_work);
+	mq->group = group;
+	INIT_WORK(&mq->dispatch_work, morse_skbq_dispatch_work);
 }
 
 void morse_skbq_finish(struct morse_skbq *mq)
 {
-	if (mq->skbq_size > 0)
+	if (mq->bytes > 0)
 		MORSE_SKB_INFO(mq->mors, "Purging a non empty MorseQ. Dropping data!");
 
-	/* Clean up link to chip_if */
-	if (mq->flags & MORSE_CHIP_IF_FLAGS_DIR_TO_HOST)
-		cancel_work_sync(&mq->dispatch_work);
+	/* Clean up link to chip_if. */
+	cancel_work_sync(&mq->dispatch_work);
 	morse_skbq_purge(mq, &mq->skbq);
 	morse_skbq_purge(mq, &mq->pending);
-	mq->skbq_size = 0;
-}
-
-u32 morse_skbq_size(struct morse_skbq *mq)
-{
-	u32 count;
-
-	spin_lock_bh(&mq->lock);
-	count = __morse_skbq_size(mq);
-	spin_unlock_bh(&mq->lock);
-	return count;
 }
 
 u32 morse_skbq_count(struct morse_skbq *mq)
@@ -1486,16 +1455,6 @@ u32 morse_skbq_pending_count(struct morse_skbq *mq)
 	count = mq->pending.qlen;
 	spin_unlock_bh(&mq->lock);
 	return count;
-}
-
-u32 morse_skbq_count_tx_ready(struct morse_skbq *mq)
-{
-	struct morse *mors = mq->mors;
-
-	if (!morse_is_data_tx_allowed(mors))
-		return 0;
-
-	return morse_skbq_count(mq);
 }
 
 u32 morse_skbq_space(struct morse_skbq *mq)
@@ -1534,7 +1493,8 @@ struct sk_buff *morse_skbq_alloc_skb(struct morse_skbq *mq, unsigned int length)
 }
 
 int morse_skbq_skb_tx(struct morse_skbq *mq, struct sk_buff **skb_orig,
-		      struct morse_skb_tx_info *tx_info, u8 channel)
+		      const union morse_skb_hdr_info *info,
+		      enum morse_skb_channel channel)
 {
 	struct morse_buff_skb_header hdr;
 	struct morse *mors;
@@ -1563,6 +1523,8 @@ int morse_skbq_skb_tx(struct morse_skbq *mq, struct sk_buff **skb_orig,
 	}
 
 	is_cmd_channel = channel == MORSE_SKB_CHAN_COMMAND;
+	if (channel == MORSE_SKB_CHAN_MMAGIC)
+		is_cmd_channel = true;
 
 	if (is_cmd_channel) {
 		if (test_bit(MORSE_STATE_FLAG_HOST_TO_CHIP_CMD_BLOCKED, &mors->state_flags)) {
@@ -1597,10 +1559,10 @@ int morse_skbq_skb_tx(struct morse_skbq *mq, struct sk_buff **skb_orig,
 	hdr.offset = data - (aligned_head + sizeof(hdr));
 	hdr.checksum_upper = 0;
 	hdr.checksum_lower = 0;
-	if (tx_info)
-		memcpy(&hdr.tx_info, tx_info, sizeof(*tx_info));
+	if (info)
+		hdr.u = *info;
 	else
-		memset(&hdr.tx_info, 0, sizeof(hdr.tx_info));
+		memset(&hdr.u, 0, sizeof(hdr.u));
 
 	skb_push(skb, data - aligned_head);
 	morse_skb_header_put(&hdr, skb->data);
@@ -1620,23 +1582,6 @@ int morse_skbq_skb_tx(struct morse_skbq *mq, struct sk_buff **skb_orig,
 		morse_tx_complete_or_free(mors, skb, channel, true);
 	}
 	return ret;
-}
-
-void morse_skbq_data_traffic_pause(struct morse *mors)
-{
-	set_bit(MORSE_STATE_FLAG_DATA_TX_STOPPED, &mors->state_flags);
-	/* power-save requirements will be re-evaluated by the caller */
-}
-
-void morse_skbq_data_traffic_resume(struct morse *mors)
-{
-	clear_bit(MORSE_STATE_FLAG_DATA_TX_STOPPED, &mors->state_flags);
-
-	/* Set the TX_DATA_PEND bit. This will kick the transmission path to
-	 * send any frames pending in the TX buffers, and wake the mac80211
-	 * data Qs if they were previously stopped.
-	 */
-	set_bit(MORSE_TX_DATA_PEND, &mors->chip_if->event_flags);
 }
 
 bool morse_validate_skb_checksum(u8 *data)
@@ -1691,7 +1636,7 @@ static void morse_skbq_stale_tx_status_timer(struct timer_list *t)
 
 	spin_lock_bh(&mors->stale_status.lock);
 
-	if (mors->cfg->ops->skbq_get_tx_status_pending_count(mors))
+	if (morse_chip_if_skbs_awaiting_tx_status(mors))
 		queue_work(mors->net_wq, &mors->tx_stale_work);
 
 	spin_unlock_bh(&mors->stale_status.lock);

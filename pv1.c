@@ -233,7 +233,7 @@ void morse_mac_send_pv1_hc_action_frame(struct morse *mors,
 {
 	struct sk_buff *skb;
 	struct morse_dot11ah_s1g_action *action;
-	struct morse_skb_tx_info tx_info = { 0 };
+	union morse_skb_hdr_info skb_hdr_info = { 0 };
 	struct morse_vif *mors_vif;
 	struct morse_sta *mors_sta;
 	struct morse_skbq *mq;
@@ -298,7 +298,7 @@ void morse_mac_send_pv1_hc_action_frame(struct morse *mors,
 		return;
 
 	ie_len = morse_dot11ah_insert_pv1_hc_ie(vif, ies_mask, is_response);
-	mq = mors->cfg->ops->skbq_mgmt_tc_q(mors);
+	mq = morse_chip_if_mgmt_q(mors);
 
 	skb = morse_skbq_alloc_skb(mq, frame_len + ie_len);
 	if (!skb)
@@ -336,10 +336,10 @@ void morse_mac_send_pv1_hc_action_frame(struct morse *mors,
 	}
 
 	IEEE80211_SKB_CB(skb)->control.vif = vif;
-	morse_mac_fill_tx_info(mors, &tx_info, skb, vif,
+	morse_mac_fill_tx_info(mors, &skb_hdr_info.tx_info, skb, vif,
 		mors->custom_configs.channel_info.op_bw_mhz, sta);
 
-	ret = morse_skbq_skb_tx(mq, &skb, &tx_info, MORSE_SKB_CHAN_MGMT);
+	ret = morse_skbq_skb_tx(mq, &skb, &skb_hdr_info, MORSE_SKB_CHAN_MGMT);
 	if (ret) {
 		MORSE_ERR(mors, "%s failed\n", __func__);
 		morse_mac_skb_free(mors, skb);

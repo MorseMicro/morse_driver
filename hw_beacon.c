@@ -22,6 +22,7 @@ static const u8 morse_supported_beacon_offload_ies[] = {
 		WLAN_EID_S1G_SHORT_BCN_INTERVAL,
 		WLAN_EID_SSID,
 		WLAN_EID_VENDOR_SPECIFIC,
+		WLAN_EID_COUNTRY,
 };
 
 #define BEACON_TEMPLATE_IE_COUNT ARRAY_SIZE(morse_supported_beacon_offload_ies)
@@ -376,6 +377,8 @@ static void morse_beacon_insert_offload_ies(u8 *beacon_ies, int *ies_length,
 	/* insert ies */
 	for (i = 0; i < BEACON_TEMPLATE_IE_COUNT; i++) {
 		eid = morse_supported_beacon_offload_ies[i];
+		if (!ies_mask->ies[eid].ptr)
+			continue;
 		pos = morse_dot11_insert_ie(pos, ies_mask->ies[eid].ptr, eid,
 						    ies_mask->ies[eid].len);
 	}

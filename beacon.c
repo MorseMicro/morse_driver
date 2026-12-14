@@ -443,9 +443,8 @@ static void morse_beacon_tasklet(unsigned long data)
 	struct morse_vif *mors_vif = (struct morse_vif *)data;
 	struct ieee80211_vif *vif;
 	struct morse *mors;
-	struct morse_skb_tx_info tx_info = { 0 };
+	union morse_skb_hdr_info skb_hdr_info = { 0 };
 	int tx_bw_mhz;
-	const struct chip_if_ops *chip_if_ops;
 	bool fw_reports_tx_beacon_comp;
 	int num_bcn_vifs;
 	uint long_beacon_dtim_count;
@@ -455,7 +454,6 @@ static void morse_beacon_tasklet(unsigned long data)
 	if (!mors_vif || !mors_vif->custom_configs)
 		return;
 
-	trace_beacon_tasklet_enter(mors_vif->id);
 	mors = morse_vif_to_morse(mors_vif);
 
 	if (!mors->cfg)
@@ -480,9 +478,7 @@ static void morse_beacon_tasklet(unsigned long data)
 		MORSE_FW_FLAGS_REPORTS_TX_BEACON_COMPLETION;
 	num_bcn_vifs = atomic_read(&mors->num_bcn_vifs);
 
-	chip_if_ops = mors->cfg->ops;
-
-	mq = chip_if_ops->skbq_bcn_tc_q(mors);
+	mq = morse_chip_if_beacon_q(mors);
 	if (!mq) {
 		MORSE_BEACON_ERR_RATELIMITED(mors, "%s: no matching Q found\n", __func__);
 		return;
@@ -520,18 +516,9 @@ static void morse_beacon_tasklet(unsigned long data)
 	tx_bw_mhz = (mors->enable_subbands == SUBBANDS_MODE_DISABLED) ?
 	    mors->custom_configs.channel_info.op_bw_mhz :
 	    mors->custom_configs.channel_info.pri_bw_mhz;
-	morse_beacon_fill_tx_info(mors, &tx_info, beacon, mors_vif, tx_bw_mhz);
-	morse_skbq_skb_tx(mq, &beacon, &tx_info, MORSE_SKB_CHAN_BEACON);
-
-	/* Wake up pageset handler */
-	trace_beacon_tasklet_exit(mors->chip_if->event_flags);
-
-	/* TODO: currently due to the way we implement firmware beaconing,
-	 * these might still get sent before the DTIM beacon.
-	 */
-	if (!test_bit(MORSE_STATE_FLAG_DATA_QS_STOPPED, &mors->state_flags))
-		morse_mac_send_buffered_bc(vif);
-
+	morse_beacon_fill_tx_info(mors, &skb_hdr_info.tx_info, beacon, mors_vif, tx_bw_mhz);
+	morse_skbq_skb_tx(mq, &beacon, &skb_hdr_info, MORSE_SKB_CHAN_BEACON);
+	morse_mac_send_buffered_bc(vif);
 	morse_raw_beacon_sent(mors_vif);
 }
 

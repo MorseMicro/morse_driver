@@ -730,8 +730,8 @@ int morse_firmware_magic_verify(struct morse *mors)
 
 	morse_claim_bus(mors);
 
-	morse_reg32_read(mors, mors->cfg->host_table_ptr +
-			 offsetof(struct host_table, magic_number), &magic);
+	(void)morse_reg32_read(mors, mors->cfg->host_table_ptr +
+				offsetof(struct host_table, magic_number), &magic);
 
 	if (magic != MORSE_REG_HOST_MAGIC_VALUE(mors)) {
 		MORSE_ERR(mors, "FW magic mismatch 0x%08x:0x%08x\n",
@@ -1035,6 +1035,91 @@ static void update_max_ap_num_sta(struct morse *mors,
 			mors->max_ap_num_sta);
 }
 
+static void parse_fw_version(struct morse *mors)
+{
+	int major;
+	int minor;
+	int patch;
+	int chip_ver;
+
+	/* Chip-qualified tags are expected as rel_<chip>_<major>_<minor>_<patch>,
+	 * where <chip> is a 6-character identifier such as mm6108.
+	 */
+	if (sscanf(mors->fw_version, "rel_%d_%d_%d", &major, &minor, &patch) == 3 ||
+	    sscanf(mors->fw_version, "rel_mm%4d_%d_%d_%d", &chip_ver, &major, &minor,
+		   &patch) == 4) {
+		MORSE_WARN_ON_ONCE(FEATURE_ID_DEFAULT, major > __UINT8_MAX__);
+		MORSE_WARN_ON_ONCE(FEATURE_ID_DEFAULT, minor > __UINT8_MAX__);
+		MORSE_WARN_ON_ONCE(FEATURE_ID_DEFAULT, patch > __UINT8_MAX__);
+		mors->sw_ver.major = major;
+		mors->sw_ver.minor = minor;
+		mors->sw_ver.patch = patch;
+	}
+}
+
+static void read_fw_version(struct morse *mors,
+			    struct extended_host_table_fw_version_location *fw_version)
+{
+	u32 addr = le32_to_cpu(fw_version->addr);
+	u32 len = le32_to_cpu(fw_version->len);
+	int ret;
+	u32 dma_len;
+	u8 *buf;
+
+	if (!addr || !len || len > MORSE_CMD_MAX_VERSION_LEN) {
+		MORSE_WARN(mors, "Invalid FW version location 0x%08x len %u\n", addr, len);
+		return;
+	}
+
+	dma_len = ROUND_BYTES_TO_WORD(len);
+
+	buf = kmalloc(dma_len, GFP_KERNEL);
+	if (!buf) {
+		morse_firmware_set_version(mors, NULL);
+		return;
+	}
+
+	morse_claim_bus(mors);
+	ret = morse_dm_read(mors, addr, buf, dma_len);
+	morse_release_bus(mors);
+
+	if (ret) {
+		MORSE_ERR(mors, "Failed to read FW version string (ret:%d)\n", ret);
+		kfree(buf);
+		morse_firmware_set_version(mors, NULL);
+		return;
+	}
+
+	memcpy(mors->fw_version, buf, len);
+	kfree(buf);
+	mors->fw_version[len] = '\0';
+	morse_firmware_set_version(mors, mors->fw_version);
+}
+
+void morse_firmware_set_version(struct morse *mors, const char *version)
+{
+	memset(&mors->sw_ver, 0, sizeof(mors->sw_ver));
+
+	if (!version) {
+		mors->fw_version[0] = '\0';
+		return;
+	}
+
+	/* The version may have been read directly into mors->fw_version */
+	if (version != mors->fw_version &&
+	    strscpy(mors->fw_version, version, sizeof(mors->fw_version)) == -E2BIG)
+		MORSE_WARN(mors, "Firmware version string truncated\n");
+
+	MORSE_INFO(mors, "Morse Driver Version: %s, Morse FW Version: %s\n",
+		   DRV_VERSION, mors->fw_version);
+	parse_fw_version(mors);
+}
+
+bool morse_firmware_version_is_set(struct morse *mors)
+{
+	return mors->fw_version[0] != '\0';
+}
+
 static void update_validate_skb_checksum(struct morse *mors,
 					 struct extended_host_table_insert_skb_checksum
 					 *validate_checksum)
@@ -1079,6 +1164,8 @@ const char *morse_firmware_boot_code_to_str(enum morse_cmd_boot_code boot_code)
 		return "BCF regdom CRC invalid";
 	case MORSE_CMD_BOOT_CODE_BCF_PARSE_FAIL:
 		return "BCF parse fail";
+	case MORSE_CMD_BOOT_CODE_BCF_VALUE_UNSUPPORTED:
+		return "BCF value not supported";
 	case MORSE_CMD_BOOT_CODE_COMPLETE:
 		return "Boot completed successfully";
 	}
@@ -1094,6 +1181,8 @@ int morse_firmware_parse_extended_host_table(struct morse *mors)
 	struct extended_host_table *ext_host_table = NULL;
 
 	mors->boot_code = MORSE_CMD_BOOT_CODE_NONE;
+	mors->traffic_control.hw_sources_addr = 0;
+	mors->fno.status_addr = 0;
 
 	morse_coredump_remove_crash_info_locations(mors);
 
@@ -1164,6 +1253,24 @@ int morse_firmware_parse_extended_host_table(struct morse *mors)
 		case MORSE_FW_HOST_TABLE_TAG_CRASH_INFO_LOCATION:
 			morse_coredump_add_crash_info_location(mors,
 					(struct extended_host_table_crash_info_location *)hdr);
+			break;
+		case MORSE_FW_HOST_TABLE_TAG_TRAFFIC_CONTROL_SRC_LOCATION: {
+			struct extended_host_table_traffic_control_src_location *tc_src =
+				(struct extended_host_table_traffic_control_src_location *)hdr;
+
+			mors->traffic_control.hw_sources_addr = le32_to_cpu(tc_src->addr);
+			break;
+		}
+		case MORSE_FW_HOST_TABLE_TAG_FNO_STATUS_LOCATION: {
+			struct extended_host_table_fno_status_location *fno_status =
+				(struct extended_host_table_fno_status_location *)hdr;
+
+			mors->fno.status_addr = le32_to_cpu(fno_status->addr);
+			break;
+		}
+		case MORSE_FW_HOST_TABLE_TAG_FW_VERSION_LOCATION:
+			read_fw_version(mors,
+					(struct extended_host_table_fw_version_location *)hdr);
 			break;
 		default:
 			break;

@@ -23,6 +23,8 @@
 /* Serialise operations that manipulate the CSSID list */
 spinlock_t cssid_list_lock;
 static LIST_HEAD(cssid_list);
+/* Number of entries in cssid_list, protected by cssid_list_lock */
+static unsigned int cssid_list_count;
 
 int morse_dot11ah_init(void)
 {
@@ -68,6 +70,41 @@ static bool morse_dot11ah_cssid_has_expired(struct morse_dot11ah_cssid_item *ite
 	return false;
 }
 
+/** morse_dot11ah_cssid_free_item - Remove a cssid entry from the list and free it.
+ * @item: pointer to cssid item
+ */
+static void morse_dot11ah_cssid_free_item(struct morse_dot11ah_cssid_item *item)
+{
+	lockdep_assert_held(&cssid_list_lock);
+
+	list_del(&item->list);
+	kfree(item->ies);
+	kfree(item);
+	cssid_list_count--;
+}
+
+/** morse_dot11ah_cssid_make_room - Make room for a new entry in a full cssid list.
+ *
+ * Expired entries are freed first. If the list is still full, the least recently seen entry is
+ * evicted, so that a flood of spoofed BSSIDs cannot lock out real BSSs.
+ */
+static void morse_dot11ah_cssid_make_room(void)
+{
+	struct morse_dot11ah_cssid_item *item, *tmp, *oldest = NULL;
+
+	lockdep_assert_held(&cssid_list_lock);
+
+	list_for_each_entry_safe(item, tmp, &cssid_list, list) {
+		if (morse_dot11ah_cssid_has_expired(item))
+			morse_dot11ah_cssid_free_item(item);
+		else if (!oldest || time_before(item->last_seen, oldest->last_seen))
+			oldest = item;
+	}
+
+	if (cssid_list_count >= MORSE_CSSID_LIST_MAX_ENTRIES && oldest)
+		morse_dot11ah_cssid_free_item(oldest);
+}
+
 /*
  * Public functions used in  dot11ah module
  */
@@ -82,11 +119,8 @@ struct morse_dot11ah_cssid_item *morse_dot11ah_find_cssid_item_for_bssid(const u
 			return item;
 		}
 
-		if (morse_dot11ah_cssid_has_expired(item)) {
-			list_del(&item->list);
-			kfree(item->ies);
-			kfree(item);
-		}
+		if (morse_dot11ah_cssid_has_expired(item))
+			morse_dot11ah_cssid_free_item(item);
 	}
 
 	return NULL;
@@ -109,10 +143,10 @@ struct morse_dot11ah_cssid_item *morse_dot11ah_find_bssid(const u8 bssid[ETH_ALE
 	return NULL;
 }
 
-void morse_dot11ah_store_cssid(struct dot11ah_ies_mask *ies_mask, u16 capab_info, u8 *s1g_ies,
-			       int s1g_ies_len, const u8 *bssid,
-			       struct dot11ah_update_rx_beacon_vals *vals,
-			       __le16 fc)
+int morse_dot11ah_store_cssid(struct dot11ah_ies_mask *ies_mask, u16 capab_info, u8 *s1g_ies,
+			      int s1g_ies_len, const u8 *bssid,
+			      struct dot11ah_update_rx_beacon_vals *vals,
+			      __le16 fc)
 {
 	/**
 	 * Kernel allocations in this function must be atomic as it occurs
@@ -125,15 +159,19 @@ void morse_dot11ah_store_cssid(struct dot11ah_ies_mask *ies_mask, u16 capab_info
 	u8 network_id_eid;
 	bool is_probe_resp = ieee80211_is_probe_resp(fc);
 	u16 mad = 0;
+	int ret = 0;
 
 	if (WARN_ON(!bssid))
-		return;
+		return -EINVAL;
 
 	network_id_eid = morse_is_mesh_network(ies_mask) ? WLAN_EID_MESH_ID : WLAN_EID_SSID;
 	cssid = morse_generate_cssid(ies_mask->ies[network_id_eid].ptr,
 		ies_mask->ies[network_id_eid].len);
 	ssid = ies_mask->ies[network_id_eid].ptr;
 	length = ies_mask->ies[network_id_eid].len;
+
+	if (length > sizeof(item->ssid))
+		return -EINVAL;
 
 	/* Derive MAD if set (only present in probe response frames) */
 	if (is_probe_resp && ies_mask->ies[WLAN_EID_S1G_MAX_AWAY_DURATION].ptr) {
@@ -203,9 +241,14 @@ void morse_dot11ah_store_cssid(struct dot11ah_ies_mask *ies_mask, u16 capab_info
 		goto exit;
 	}
 
+	if (cssid_list_count >= MORSE_CSSID_LIST_MAX_ENTRIES)
+		morse_dot11ah_cssid_make_room();
+
 	item = kmalloc(sizeof(*item), GFP_ATOMIC);
-	if (!item)
+	if (!item) {
+		ret = -ENOMEM;
 		goto exit;
+	}
 
 	item->cssid = cpu_to_le32(cssid);
 	item->ssid_len = length;
@@ -219,6 +262,7 @@ void morse_dot11ah_store_cssid(struct dot11ah_ies_mask *ies_mask, u16 capab_info
 	item->ies = kmalloc(s1g_ies_len, GFP_ATOMIC);
 	if (!item->ies) {
 		kfree(item);
+		ret = -ENOMEM;
 		goto exit;
 	}
 
@@ -228,9 +272,12 @@ void morse_dot11ah_store_cssid(struct dot11ah_ies_mask *ies_mask, u16 capab_info
 	memcpy(item->bssid, bssid, ETH_ALEN);
 
 	list_add(&item->list, &cssid_list);
+	cssid_list_count++;
 
 exit:
 	spin_unlock_bh(&cssid_list_lock);
+
+	return ret;
 }
 
 /*
@@ -250,7 +297,8 @@ bool morse_mac_find_channel_info_for_bssid(const u8 bssid[ETH_ALEN],
 
 	if (item) {
 		op = (u8 *)morse_dot11_find_ie(WLAN_EID_S1G_OPERATION, item->ies, item->ies_len);
-		if (op) {
+		/* Stored IEs may hold a truncated element the RX validator did not see */
+		if (op && op[1] >= MORSE_S1G_OPERATION_IE_LEN) {
 			u8 prim_chan_num = op[4];
 			u8 op_chan_num = op[5];
 			u8 chan_loc = IEEE80211AH_S1G_OPERATION_GET_PRIM_CHAN_LOC(op[2]);
@@ -283,7 +331,7 @@ int morse_dot11_find_bssid_on_channel(u32 op_chan_freq_hz, u8 bssid[ETH_ALEN])
 		u8 *op = (u8 *)morse_dot11_find_ie(WLAN_EID_S1G_OPERATION, item->ies,
 						   item->ies_len);
 
-		if (op) {
+		if (op && op[1] >= MORSE_S1G_OPERATION_IE_LEN) {
 			u8 ap_chan_num = op[5];
 			u32 ap_freq = morse_dot11ah_s1g_chan_to_s1g_freq(ap_chan_num);
 
@@ -307,11 +355,8 @@ void morse_dot11ah_clear_list(void)
 
 	spin_lock_bh(&cssid_list_lock);
 	/* Free allocated list */
-	list_for_each_entry_safe(item, tmp, &cssid_list, list) {
-		list_del(&item->list);
-		kfree(item->ies);
-		kfree(item);
-	}
+	list_for_each_entry_safe(item, tmp, &cssid_list, list)
+		morse_dot11ah_cssid_free_item(item);
 	spin_unlock_bh(&cssid_list_lock);
 }
 EXPORT_SYMBOL(morse_dot11ah_clear_list);
@@ -398,9 +443,7 @@ bool morse_dot11ah_add_mesh_peer(struct dot11ah_ies_mask *ies_mask, u16 capab_in
 		return false;
 
 	/* Create entry for this new mesh peer */
-	morse_dot11ah_store_cssid(ies_mask, capab_info, NULL, 0, peer_mac_addr, NULL, 0);
-
-	return true;
+	return !morse_dot11ah_store_cssid(ies_mask, capab_info, NULL, 0, peer_mac_addr, NULL, 0);
 }
 EXPORT_SYMBOL(morse_dot11ah_add_mesh_peer);
 
@@ -417,9 +460,7 @@ bool morse_dot11ah_del_mesh_peer(const u8 *peer_mac_addr)
 	spin_lock_bh(&cssid_list_lock);
 	list_for_each_entry_safe(item, tmp, &cssid_list, list) {
 		if (mac2uint64(item->bssid) == bssid_64) {
-			list_del(&item->list);
-			kfree(item->ies);
-			kfree(item);
+			morse_dot11ah_cssid_free_item(item);
 			ret = true;
 			break;
 		}
@@ -453,13 +494,10 @@ int morse_dot11ah_find_no_of_mesh_neighbors(u16 beacon_int)
 
 	spin_lock_bh(&cssid_list_lock);
 	list_for_each_entry_safe(item, tmp, &cssid_list, list) {
-		if (morse_dot11ah_cssid_has_expired(item)) {
-			list_del(&item->list);
-			kfree(item->ies);
-			kfree(item);
-		} else if (item->mesh_beacon && (item->beacon_int == beacon_int)) {
+		if (morse_dot11ah_cssid_has_expired(item))
+			morse_dot11ah_cssid_free_item(item);
+		else if (item->mesh_beacon && (item->beacon_int == beacon_int))
 			mesh_neighbor_count++;
-		}
 	}
 	spin_unlock_bh(&cssid_list_lock);
 

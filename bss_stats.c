@@ -102,6 +102,7 @@ static void prepare_sta_stats(void *data, struct morse_sta *msta)
 	struct morse_sta_entry *sta_entry;
 	struct max_mcs_info tx_mcs_info;
 	struct max_mcs_info rx_mcs_info;
+	struct mmrc_rate tx_rate;
 	size_t partial_stats_size = offsetof(struct morse_sta_stats, last_reset_time);
 	unsigned long next_hist_reset = 0;
 	u64 now, elapsed_ns;
@@ -184,29 +185,28 @@ static void prepare_sta_stats(void *data, struct morse_sta *msta)
 
 	find_max_mcs_info(bs_sta->stats, true, &tx_mcs_info);
 	find_max_mcs_info(bs_sta->stats, false, &rx_mcs_info);
+	tx_rate = READ_ONCE(msta->last_tx_rate);
 
 	sta_stats->avg_tx_mcs_info.mcs = tx_mcs_info.mcs;
 	sta_stats->avg_tx_mcs_info.bw = tx_mcs_info.bw;
-	sta_stats->avg_tx_mcs_info.short_gi = msta->last_sta_tx_rate.guard;
+	sta_stats->avg_tx_mcs_info.short_gi = tx_rate.guard;
 	sta_stats->avg_rx_mcs_info.mcs = rx_mcs_info.mcs;
 	sta_stats->avg_rx_mcs_info.bw = rx_mcs_info.bw;
 	sta_stats->last_tx_rate_kbps =
-	    BPS_TO_KBPS(mmrc_calculate_theoretical_throughput(msta->last_sta_tx_rate));
+	    BPS_TO_KBPS(mmrc_calculate_theoretical_throughput(tx_rate));
 	if (msta->last_rx.is_data_set) {
 		struct morse_skb_rx_status *status = &msta->last_rx.data_status;
+		struct mmrc_rate rx_rate = {};
 
-		msta->last_sta_rx_rate.guard = morse_ratecode_sgi_get(status->morse_ratecode);
-		msta->last_sta_rx_rate.flags = morse_ratecode_rts_get(status->morse_ratecode);
-		msta->last_sta_rx_rate.rate =
-			morse_ratecode_mcs_index_get(status->morse_ratecode);
-		msta->last_sta_rx_rate.ss =
-			morse_ratecode_nss_index_get(status->morse_ratecode);
-		msta->last_sta_rx_rate.bw =
-			morse_ratecode_bw_index_get(status->morse_ratecode);
+		rx_rate.guard = morse_ratecode_sgi_get(status->morse_ratecode);
+		rx_rate.flags = morse_ratecode_rts_get(status->morse_ratecode);
+		rx_rate.rate = morse_ratecode_mcs_index_get(status->morse_ratecode);
+		rx_rate.ss = morse_ratecode_nss_index_get(status->morse_ratecode);
+		rx_rate.bw = morse_ratecode_bw_index_get(status->morse_ratecode);
 
 		sta_stats->last_rx_rate_kbps =
-			BPS_TO_KBPS(mmrc_calculate_theoretical_throughput(msta->last_sta_rx_rate));
-		sta_stats->avg_rx_mcs_info.short_gi = msta->last_sta_rx_rate.guard;
+			BPS_TO_KBPS(mmrc_calculate_theoretical_throughput(rx_rate));
+		sta_stats->avg_rx_mcs_info.short_gi = rx_rate.guard;
 	}
 #endif
 	for (ac = 0; ac < IEEE80211_NUM_ACS; ac++) {
@@ -309,6 +309,7 @@ void morse_bss_stats_update_tx(struct ieee80211_vif *vif, struct sk_buff *skb,
 	struct morse *mors;
 	struct morse_sta_stats *entry;
 	struct ieee80211_tx_info *txi;
+	struct mmrc_rate tx_rate;
 	size_t len;
 	u16 tid;
 	int ac;
@@ -367,8 +368,9 @@ void morse_bss_stats_update_tx(struct ieee80211_vif *vif, struct sk_buff *skb,
 	}
 	entry->last_tx_timestamp_us = now_us;
 #ifdef CONFIG_MORSE_RC
-	if (mmrc_rate_is_valid(&msta->last_sta_tx_rate))
-		entry->tx_mcs_hist.h[msta->last_sta_tx_rate.rate][msta->last_sta_tx_rate.bw]++;
+	tx_rate = READ_ONCE(msta->last_tx_rate);
+	if (mmrc_rate_is_valid(&tx_rate, msta->rc.tb ? &msta->rc.tb->caps : NULL))
+		entry->tx_mcs_hist.h[tx_rate.rate][tx_rate.bw]++;
 #endif
 
 	spin_unlock_bh(&bss_stats->lock);
@@ -432,7 +434,7 @@ void morse_bss_stats_update_rx(struct ieee80211_vif *vif, struct sk_buff *skb,
 #ifdef CONFIG_MORSE_RC
 	rx_rate.rate = morse_ratecode_mcs_index_get(rx_status->morse_ratecode);
 	rx_rate.bw = morse_ratecode_bw_index_get(rx_status->morse_ratecode);
-	if (mmrc_rate_is_valid(&rx_rate))
+	if (mmrc_rate_is_valid(&rx_rate, msta->rc.tb ? &msta->rc.tb->caps : NULL))
 		entry->rx_mcs_hist.h[rx_rate.rate][rx_rate.bw]++;
 	else
 		MORSE_ERR_RATELIMITED(mors, "%s: Invalid Rx bw:%u mcs:%u\n",
@@ -573,12 +575,11 @@ static int morse_bss_stats_remove_all(struct morse_vif *mors_vif,
 	return 0;
 }
 
-void morse_bss_stats_reconfig(struct morse *mors, struct morse_vif *mors_vif)
+void morse_bss_stats_reconfig(struct morse *mors, struct morse_vif *mors_vif,
+			      const struct morse_persistent_vif_configs *mors_vif_conf)
 {
 	struct morse_bss_stats_context *bss_stats;
 	struct morse_bss_stats_config *bss_stats_conf = NULL;
-	struct morse_persistent_vif_configs *mors_vif_conf =
-					morse_get_vif_conf_from_id(mors, mors_vif->id);
 
 	lockdep_assert_held(&mors->persistent_vif_config.lock);
 
@@ -586,7 +587,7 @@ void morse_bss_stats_reconfig(struct morse *mors, struct morse_vif *mors_vif)
 		return;
 
 	bss_stats = &mors_vif->bss_stats;
-	bss_stats_conf = &mors_vif_conf->bss_stats_conf;
+	bss_stats_conf = (struct morse_bss_stats_config *)&mors_vif_conf->bss_stats_conf;
 
 	if (!bss_stats_conf)
 		return;

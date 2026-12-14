@@ -1359,6 +1359,21 @@ static struct morse_regdomain mors_tr_regdom = {
 	.channelization_scheme = CHANNELIZATION_SCHEME_NONE
 };
 
+struct morse_reg_rule tw_reg_rules[] = {
+	/* S1G Actual Frequencies */
+	_MRR_KHZ(920500, 924500, 4000, 0, 33, AUTO_BW, 10000, 10000, false, 0, 0, 0),
+
+	/* S1G->11ac Mapped Frequencies */
+	_MRR(5170, 5250,  80, 0, 33, AUTO_BW, 10000, 10000, false, 0, 0, 0),
+};
+
+static struct morse_regdomain mors_tw_regdom = {
+	.n_reg_rules = ARRAY_SIZE(tw_reg_rules),
+	.alpha2 = CHANNEL_ALPHA_TW,
+	.reg_rules = tw_reg_rules,
+	.channelization_scheme = CHANNELIZATION_SCHEME_NONE
+};
+
 struct morse_reg_rule ua_reg_rules[] = {
 	/* S1G Actual Frequencies */
 	_MRR(863, 865, 1, 0, 16, AUTO_BW,  1000,   280, false, 0, 0, 0),
@@ -1525,6 +1540,7 @@ static struct morse_regdomain *mors_regions[] = {
 	&mors_sm_regdom,
 	&mors_sv_regdom,
 	&mors_tr_regdom,
+	&mors_tw_regdom,
 	&mors_ua_regdom,
 	&mors_ug_regdom,
 	&mors_us_regdom,

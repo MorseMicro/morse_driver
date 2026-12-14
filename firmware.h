@@ -65,6 +65,9 @@ enum morse_fw_extended_host_table_tag {
 	MORSE_FW_HOST_TABLE_TAG_MAX_AP_NUM_STA = 7,
 	MORSE_FW_HOST_TABLE_TAG_BOOT_CODE = 8,
 	MORSE_FW_HOST_TABLE_TAG_CRASH_INFO_LOCATION = 9,
+	MORSE_FW_HOST_TABLE_TAG_TRAFFIC_CONTROL_SRC_LOCATION = 10,
+	MORSE_FW_HOST_TABLE_TAG_FNO_STATUS_LOCATION = 11,
+	MORSE_FW_HOST_TABLE_TAG_FW_VERSION_LOCATION = 12,
 };
 
 struct extended_host_table_tlv_hdr {
@@ -162,6 +165,24 @@ struct extended_host_table_crash_info_location {
 	__le32 len;
 };
 
+struct extended_host_table_traffic_control_src_location {
+	struct extended_host_table_tlv_hdr header;
+	__le32 addr;
+};
+
+struct extended_host_table_fno_status_location {
+	struct extended_host_table_tlv_hdr header;
+	__le32 addr;
+};
+
+struct extended_host_table_fw_version_location {
+	struct extended_host_table_tlv_hdr header;
+	/** Chip address of the firmware version string */
+	__le32 addr;
+	/** Size of the firmware version string buffer, including NUL padding */
+	__le32 len;
+};
+
 struct extended_host_table {
 	/** The length of this table */
 	__le32 extended_host_table_length;
@@ -225,6 +246,23 @@ char *morse_firmware_build_fw_path(struct morse *mors);
  * Return: 0 if the table was read successfully, error otherwise.
  */
 int morse_firmware_parse_extended_host_table(struct morse *mors);
+
+/**
+ * morse_firmware_set_version() - Store the firmware version string and parse its release number
+ *
+ * @mors: pointer to the chip object
+ * @version: NUL terminated firmware version string, or %NULL to clear it.
+ */
+void morse_firmware_set_version(struct morse *mors, const char *version);
+
+/**
+ * morse_firmware_version_is_set() - Check if the firmware version string is known
+ *
+ * @mors: pointer to the chip object
+ *
+ * Return: true if the firmware version string has been set, false otherwise.
+ */
+bool morse_firmware_version_is_set(struct morse *mors);
 
 /**
  * morse_firmware_get_host_table_ptr - Read the host table

@@ -23,6 +23,7 @@
 #define CAC_CFG_CHANGE_RULE_MAX		(8)
 
 struct morse_vif;
+struct morse_persistent_vif_configs;
 
 enum cac_command {
 	CAC_COMMAND_DISABLE = 0,
@@ -192,7 +193,9 @@ int morse_cac_init(struct morse *mors, struct morse_vif *mors_vif, bool in_recon
  * morse_cac_reconfig() - Restore the CAC config.
  * @mors:	Global Morse structure.
  * @mors_vif:	Virtual interface.
+ * @mors_vif_conf:	Persistent config of the VIF.
  */
-void morse_cac_reconfig(struct morse *mors, struct morse_vif *mors_vif);
+void morse_cac_reconfig(struct morse *mors, struct morse_vif *mors_vif,
+			const struct morse_persistent_vif_configs *mors_vif_conf);
 
 #endif /* !_CAC_H_ */

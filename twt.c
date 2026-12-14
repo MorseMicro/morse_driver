@@ -371,7 +371,7 @@ static int morse_mac_send_twt_action_frame(struct morse *mors,
 {
 	struct sk_buff *skb;
 	struct morse_dot11ah_s1g_twt_action *twt_action;
-	struct morse_skb_tx_info tx_info = { 0 };
+	union morse_skb_hdr_info skb_hdr_info = { 0 };
 	struct morse_vif *mors_vif;
 	struct ieee80211_sta *sta;
 	struct morse_skbq *mq;
@@ -383,7 +383,7 @@ static int morse_mac_send_twt_action_frame(struct morse *mors,
 
 	mors_vif = ieee80211_vif_to_morse_vif(vif);
 
-	mq = mors->cfg->ops->skbq_mgmt_tc_q(mors);
+	mq = morse_chip_if_mgmt_q(mors);
 
 	skb = morse_skbq_alloc_skb(mq, sizeof(*twt_action) + twt_ie_size);
 	if (!skb)
@@ -453,12 +453,12 @@ static int morse_mac_send_twt_action_frame(struct morse *mors,
 		return 0;
 	}
 
-	morse_mac_fill_tx_info(mors, &tx_info, skb, vif,
+	morse_mac_fill_tx_info(mors, &skb_hdr_info.tx_info, skb, vif,
 				mors->custom_configs.channel_info.op_bw_mhz, sta);
 
 	rcu_read_unlock();
 
-	ret = morse_skbq_skb_tx(mq, &skb, &tx_info, MORSE_SKB_CHAN_MGMT);
+	ret = morse_skbq_skb_tx(mq, &skb, &skb_hdr_info, MORSE_SKB_CHAN_MGMT);
 	if (ret) {
 		MORSE_ERR(mors, "%s: failed to send TWT action frame\n", __func__);
 		goto exit;
@@ -2371,10 +2371,9 @@ int morse_process_twt_cmd(struct morse *mors, struct morse_vif *mors_vif, struct
 	return -EFAULT;
 }
 
-void morse_twt_reconfig(struct morse *mors, struct morse_vif *mors_vif)
+void morse_twt_reconfig(struct morse *mors, struct morse_vif *mors_vif,
+			const struct morse_persistent_vif_configs *mors_vif_conf)
 {
-	struct morse_persistent_vif_configs *mors_vif_conf =
-					morse_get_vif_conf_from_id(mors, mors_vif->id);
 	struct morse_twt_config *twt_conf;
 
 	lockdep_assert_held(&mors->persistent_vif_config.lock);
@@ -2382,7 +2381,7 @@ void morse_twt_reconfig(struct morse *mors, struct morse_vif *mors_vif)
 	if (!mors_vif_conf)
 		return;
 
-	twt_conf = &mors_vif_conf->twt_conf;
+	twt_conf = (struct morse_twt_config *)&mors_vif_conf->twt_conf;
 
 	/* TWT configured is already removed or no valid agreement present.
 	 * No need to proceed with installation.

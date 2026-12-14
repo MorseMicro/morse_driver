@@ -14,6 +14,8 @@
 #include "debug.h"
 #include "dot11ah/dot11ah.h"
 #include "command.h"
+#include "coredump.h"
+#include "firmware.h"
 #include "skbq.h"
 #include "mac.h"
 #include "skb_header.h"
@@ -157,8 +159,7 @@ static int morse_cmd_tx(struct morse *mors, struct morse_cmd_resp *resp,
 
 	BUILD_BUG_ON(sizeof(struct morse_cmd_resp_cb) > IEEE80211_TX_INFO_DRIVER_DATA_SIZE);
 
-
-	cmd_q = mors->cfg->ops->skbq_cmd_tc_q(mors);
+	cmd_q = morse_chip_if_cmd_q(mors);
 	if (!cmd_q)
 		/* No control pageset, not supported by FW */
 		return -ENODEV;
@@ -325,8 +326,6 @@ static int morse_cmd_coredump(struct morse *mors)
 {
 	int ret;
 	unsigned long rem;
-	/* A core dump typically takes ~30s, applying a x2 buffer for completion */
-	const int timeout_ms = 60000;
 	DECLARE_COMPLETION_ONSTACK(user_coredump_comp);
 
 	lockdep_assert_held(&mors->lock);
@@ -337,10 +336,11 @@ static int morse_cmd_coredump(struct morse *mors)
 
 	mors->user_coredump_comp = &user_coredump_comp;
 	set_bit(MORSE_STATE_FLAG_DO_COREDUMP, &mors->state_flags);
-	schedule_work(&mors->recovery.driver_restart);
+	morse_watchdog_driver_restart(mors);
 
 	mutex_unlock(&mors->lock);
-	rem = wait_for_completion_timeout(&user_coredump_comp, msecs_to_jiffies(timeout_ms));
+	rem = wait_for_completion_timeout(&user_coredump_comp,
+					  msecs_to_jiffies(MORSE_COREDUMP_TIMEOUT_MS));
 	mutex_lock(&mors->lock);
 
 	mors->user_coredump_comp = NULL;
@@ -425,6 +425,32 @@ static int morse_process_cac_cmd(struct morse *mors, struct morse_vif *mors_vif,
 	default:
 		return -EINVAL;
 	}
+}
+
+static int set_s1g_op_class(struct morse *mors, struct morse_cmd_req *req)
+{
+	struct morse_cmd_req_set_s1g_op_class *req_op =
+		(struct morse_cmd_req_set_s1g_op_class *)req;
+
+	mors->custom_configs.channel_info.s1g_operating_class = req_op->opclass;
+	mors->custom_configs.channel_info.pri_global_operating_class = req_op->prim_opclass;
+
+	return 0;
+}
+
+static int set_s1g_prim_chan_params(struct morse *mors, struct morse_cmd_req *req)
+{
+	struct morse_cmd_req_set_s1g_prim_chan_params *req_prim_chan =
+		(struct morse_cmd_req_set_s1g_prim_chan_params *)req;
+	struct morse_channel_info *stored_info = &mors->custom_configs.default_bw_info;
+
+	if (req_prim_chan->chan_idx != MORSE_CMD_CHANNEL_IDX_NOT_SET)
+		stored_info->pri_1mhz_chan_idx = req_prim_chan->chan_idx;
+
+	if (req_prim_chan->bw_mhz != MORSE_CMD_CHANNEL_BW_NOT_SET)
+		stored_info->pri_bw_mhz = req_prim_chan->bw_mhz;
+
+	return 0;
 }
 
 static void morse_cmd_resp_init(struct morse_cmd_resp *resp, u16 len, int status)
@@ -541,16 +567,14 @@ static int morse_cmd_drv(struct morse *mors,
 			ret = -EFAULT;
 		}
 		break;
-	case MORSE_CMD_ID_SET_S1G_OP_CLASS: {
-		struct morse_cmd_req_set_s1g_op_class *req_op =
-			(struct morse_cmd_req_set_s1g_op_class *)req;
-		mors->custom_configs.channel_info.s1g_operating_class = req_op->opclass;
-		mors->custom_configs.channel_info.pri_global_operating_class = req_op->prim_opclass;
-		ret = 0;
-
+	case MORSE_CMD_ID_SET_S1G_OP_CLASS:
+		ret = set_s1g_op_class(mors, req);
 		morse_cmd_resp_init(resp, 4, ret);
 		break;
-	}
+	case MORSE_CMD_ID_SET_S1G_PRIM_CHAN_PARAMS:
+		ret = set_s1g_prim_chan_params(mors, req);
+		morse_cmd_resp_init(resp, 4, ret);
+		break;
 	case MORSE_CMD_ID_SEND_WAKE_ACTION_FRAME:
 		ret = morse_cmd_send_wake_action_frame(mors, req);
 		morse_cmd_resp_init(resp, 4, ret);
@@ -668,7 +692,7 @@ static int morse_cmd_drv(struct morse *mors,
 int morse_cmd_resp_process(struct morse *mors, struct sk_buff *skb)
 {
 	int length, ret = -ESRCH;	/* No such process */
-	struct morse_skbq *cmd_q = mors->cfg->ops->skbq_cmd_tc_q(mors);
+	struct morse_skbq *cmd_q = morse_chip_if_cmd_q(mors);
 	struct morse_cmd_resp *src_resp = (struct morse_cmd_resp *)(skb->data);
 	struct sk_buff *cmd_skb = NULL;
 	struct morse_cmd_resp_cb *resp_cb;
@@ -819,7 +843,7 @@ int morse_cmd_set_txpower(struct morse *mors, s32 *out_power_mbm, int txpower_mb
 
 	ret = morse_cmd_tx(mors, (struct morse_cmd_resp *)&resp,
 			   (struct morse_cmd_req *)&req, sizeof(resp), 0, __func__);
-	if (ret == 0)
+	if (ret == 0 && out_power_mbm)
 		*out_power_mbm = QDBM_TO_MBM(le32_to_cpu(resp.power_qdbm));
 
 	return ret;
@@ -835,7 +859,7 @@ int morse_cmd_get_max_txpower(struct morse *mors, s32 *out_power_mbm)
 
 	ret = morse_cmd_tx(mors, (struct morse_cmd_resp *)&resp,
 			   (struct morse_cmd_req *)&req, sizeof(resp), 0, __func__);
-	if (ret == 0)
+	if (ret == 0 && out_power_mbm)
 		*out_power_mbm = QDBM_TO_MBM(le32_to_cpu(resp.power_qdbm));
 
 	return ret;
@@ -1124,32 +1148,8 @@ int morse_cmd_get_version(struct morse *mors)
 	ret = morse_cmd_tx(mors, (struct morse_cmd_resp *)resp,
 			   (struct morse_cmd_req *)&req, max_version_resp_size, 0, __func__);
 	if (ret == 0) {
-		int major;
-		int minor;
-		int patch;
-		int chip_ver;
-
 		resp->version[le32_to_cpu(resp->length)] = '\0';
-		MORSE_INFO(mors,
-			   "Morse Driver Version: %s, Morse FW Version: %s\n",
-			   DRV_VERSION, resp->version);
-
-		/* Chip-qualified tags are expected as rel_<chip>_<major>_<minor>_<patch>,
-		 * where <chip> is a 6-character identifier such as mm6108.
-		 */
-		if (sscanf(resp->version, "rel_%d_%d_%d", &major, &minor, &patch) == 3 ||
-			sscanf(resp->version, "rel_mm%4d_%d_%d_%d", &chip_ver, &major, &minor,
-			       &patch) == 4) {
-			MORSE_WARN_ON_ONCE(FEATURE_ID_DEFAULT, major > __UINT8_MAX__);
-			MORSE_WARN_ON_ONCE(FEATURE_ID_DEFAULT, minor > __UINT8_MAX__);
-			MORSE_WARN_ON_ONCE(FEATURE_ID_DEFAULT, patch > __UINT8_MAX__);
-			mors->sw_ver.major = major;
-			mors->sw_ver.minor = minor;
-			mors->sw_ver.patch = patch;
-		}
-
-		/* Keep the firmware version string for coredump creation */
-		morse_coredump_set_fw_version_str(mors, resp->version);
+		morse_firmware_set_version(mors, resp->version);
 	}
 
 	kfree(resp);
@@ -1272,6 +1272,8 @@ static int morse_cmd_vendor_set_channel(struct morse *mors, int cmd_len,
 	struct morse_channel_info *stored_info = &mors->custom_configs.default_bw_info;
 	const struct morse_dot11ah_channel *chan_s1g;
 	u32 op_chan_freq_hz = le32_to_cpu(drv_req->op_chan_freq_hz);
+	u32 out_power_mbm;
+	u32 power_mbm;
 
 	ret = morse_cmd_tx(mors, (struct morse_cmd_resp *)drv_resp,
 			   (struct morse_cmd_req *)drv_req, sizeof(*drv_resp), 0, __func__);
@@ -1306,11 +1308,19 @@ static int morse_cmd_vendor_set_channel(struct morse *mors, int cmd_len,
 
 	/* Update Tx power using S1G max values if possible */
 	chan_s1g = morse_dot11ah_s1g_freq_to_s1g(op_chan_freq_hz, drv_req->op_bw_mhz);
-	if (chan_s1g)
-		morse_mac_set_txpower(mors, chan_s1g->ch.max_reg_power);
-	else
+	if (chan_s1g) {
+		power_mbm = min(chan_s1g->ch.max_reg_power, mors->tx_max_power_mbm);
+		ret = morse_cmd_set_txpower(mors, &out_power_mbm, power_mbm);
+		if (ret) {
+			MORSE_ERR(mors, "%s: failed, power %d mBm ret %d\n",
+				  __func__, power_mbm, ret);
+		} else {
+			mors->tx_power_mbm = out_power_mbm;
+		}
+	} else {
 		MORSE_ERR(mors, "%s: power could not be set for channel (f:%u kHz, bw:%u MHz)",
 			  __func__, HZ_TO_KHZ(op_chan_freq_hz), drv_req->op_bw_mhz);
+	}
 
 	MORSE_INFO(mors,
 		   "%s%s: f:%d o:%d p:%d i:%d power:%d mBm\n",
@@ -1352,6 +1362,89 @@ static int morse_cmd_vendor_dhcp_offload(struct morse *mors, struct morse_cmd_re
 		}
 	}
 	return ret;
+}
+
+/**
+ * morse_cmd_vendor_heartbeat() - Handle a heartbeat command
+ *
+ * @mors:	Global Morse struct
+ * @resp:	Response for the command
+ * @req:	Command request
+ *
+ * The configuration is cached on success so it can be replayed after driver-managed firmware
+ * recovery.
+ *
+ * @return Error code on failure, 0 otherwise
+ */
+static int morse_cmd_vendor_heartbeat(struct morse *mors,
+				      struct morse_cmd_resp_vendor *resp,
+				      const struct morse_cmd_req_vendor *req)
+{
+	int ret;
+	bool has_width;
+	const struct morse_cmd_req_heartbeat *hb_req =
+		(const struct morse_cmd_req_heartbeat *)req;
+	struct morse_cmd_resp_heartbeat *hb_resp =
+		(struct morse_cmd_resp_heartbeat *)resp;
+
+	ret = morse_cmd_tx(mors, (struct morse_cmd_resp *)resp, (struct morse_cmd_req *)req,
+			   sizeof(*resp), 0, __func__);
+	if (ret)
+		return ret;
+
+	mors->heartbeat.interval_ms = le32_to_cpu(hb_resp->interval_ms);
+	mors->heartbeat.gpio = (s32)le32_to_cpu(hb_resp->gpio);
+	mors->heartbeat.flags = le32_to_cpu(hb_resp->flags);
+
+	/* Older firmware ends the response before the pulse width */
+	has_width = sizeof(hb_resp->hdr) + le16_to_cpu(hb_resp->hdr.len) >=
+		    offsetofend(struct morse_cmd_resp_heartbeat, pulse_width_ms);
+	mors->heartbeat.pulse_width_ms = has_width ? le32_to_cpu(hb_resp->pulse_width_ms) : 0;
+
+	switch (le32_to_cpu(hb_req->opcode)) {
+	case MORSE_CMD_HEARTBEAT_OPCODE_ENABLE:
+		mors->heartbeat.enabled = true;
+		break;
+	case MORSE_CMD_HEARTBEAT_OPCODE_DISABLE:
+		mors->heartbeat.enabled = false;
+		break;
+	default:
+		break;
+	}
+
+	MORSE_DBG(mors, "%s: heartbeat %s (interval:%u ms gpio:%d flags:0x%x width:%u ms)\n",
+		  __func__, mors->heartbeat.enabled ? "enabled" : "disabled",
+		  mors->heartbeat.interval_ms, mors->heartbeat.gpio,
+		  mors->heartbeat.flags, mors->heartbeat.pulse_width_ms);
+
+	return ret;
+}
+
+void morse_cmd_heartbeat_restore(struct morse *mors)
+{
+	int ret;
+	struct morse_cmd_req_heartbeat req;
+
+	if (!mors->heartbeat.enabled)
+		return;
+
+	morse_cmd_init(mors, &req.hdr, MORSE_CMD_ID_HEARTBEAT, 0, sizeof(req));
+
+	req.opcode = cpu_to_le32(MORSE_CMD_HEARTBEAT_OPCODE_ENABLE);
+	req.interval_ms = cpu_to_le32(mors->heartbeat.interval_ms);
+	req.gpio = cpu_to_le32(mors->heartbeat.gpio);
+	req.flags = cpu_to_le32(mors->heartbeat.flags);
+	req.pulse_width_ms = cpu_to_le32(mors->heartbeat.pulse_width_ms);
+
+	ret = morse_cmd_tx(mors, NULL, (struct morse_cmd_req *)&req, 0, 0, __func__);
+	if (ret) {
+		MORSE_ERR(mors, "Failed to restore heartbeat (errno:%d)\n", ret);
+		return;
+	}
+
+	MORSE_INFO(mors, "Heartbeat restored (interval:%u ms gpio:%d width:%u ms)\n",
+		   mors->heartbeat.interval_ms, mors->heartbeat.gpio,
+		   mors->heartbeat.pulse_width_ms);
 }
 
 static int morse_cmd_vendor_force_power_mode(struct morse *mors, struct morse_cmd_resp_vendor *resp,
@@ -2031,13 +2124,17 @@ int morse_cmd_vendor(struct morse *mors, struct morse_vif *mors_vif,
 	int ret;
 	u16 message_id;
 	bool direct_to_hw = false;
+	bool umac_in_hw = is_fullmac_mode();
+
+	if (is_fno_mode())
+		umac_in_hw = true;
 
 	resp->hdr.message_id = req->hdr.message_id;
 	message_id = le16_to_cpu(req->hdr.message_id);
 
 	switch (message_id) {
 	case MORSE_CMD_ID_SET_CHANNEL:
-		if (is_fullmac_mode()) {
+		if (umac_in_hw) {
 			direct_to_hw = true;
 			break;
 		}
@@ -2054,6 +2151,9 @@ int morse_cmd_vendor(struct morse *mors, struct morse_vif *mors_vif,
 		break;
 	case MORSE_CMD_ID_FORCE_POWER_MODE:
 		ret = morse_cmd_vendor_force_power_mode(mors, resp, req);
+		break;
+	case MORSE_CMD_ID_HEARTBEAT:
+		ret = morse_cmd_vendor_heartbeat(mors, resp, req);
 		break;
 	case MORSE_CMD_ID_GET_SET_GENERIC_PARAM:
 		if (is_fullmac_mode()) {
@@ -2112,6 +2212,8 @@ int morse_cmd_vendor(struct morse *mors, struct morse_vif *mors_vif,
 
 	if (is_fullmac_mode())
 		morse_cmd_vendor_postprocess_fullmac(mors, mors_vif, req, resp);
+	else if (is_fno_mode())
+		;
 	else
 		morse_cmd_vendor_postprocess(mors, mors_vif, req, resp);
 
@@ -3318,5 +3420,54 @@ int morse_cmd_set_ampdu_feedback(struct morse *mors, bool enable)
 	mors->enable_individual_agg_stats = (ret == 0 && enable);
 	MORSE_DBG(mors, "%s: aggregate feedback reporting %s\n", __func__,
 		   (ret == 0 && enable) ? "enabled" : "disabled");
+	return ret;
+}
+
+int morse_cmd_set_traffic_control_interrupts(struct morse *mors, bool enable)
+{
+	struct morse_cmd_req_get_set_generic_param req;
+
+	morse_cmd_init(mors, &req.hdr, MORSE_CMD_ID_GET_SET_GENERIC_PARAM, 0, sizeof(req));
+	req.param_id = cpu_to_le32(MORSE_CMD_PARAM_ID_TRAFFIC_CONTROL_INT);
+	req.action = cpu_to_le32(MORSE_CMD_PARAM_ACTION_SET);
+	req.flags = 0;
+	req.value = cpu_to_le32(enable ? 1 : 0);
+
+	return morse_cmd_tx(mors, NULL, (struct morse_cmd_req *)&req, 0, 0, __func__);
+}
+
+int morse_cmd_set_tx_status_flush_airtime(struct morse *mors, u32 airtime_us)
+{
+	struct morse_cmd_req_get_set_generic_param req;
+	int ret;
+
+	morse_cmd_init(mors, &req.hdr, MORSE_CMD_ID_GET_SET_GENERIC_PARAM, 0, sizeof(req));
+	req.param_id = cpu_to_le32(MORSE_CMD_PARAM_ID_TX_STATUS_FLUSH_AIRTIME_US);
+	req.action = cpu_to_le32(MORSE_CMD_PARAM_ACTION_SET);
+	req.flags = 0;
+	req.value = cpu_to_le32(airtime_us);
+
+	ret = morse_cmd_tx(mors, NULL, (struct morse_cmd_req *)&req, 0, 0, __func__);
+	if (ret == 0)
+		MORSE_DBG(mors, "%s: tx-sts will flush after accumulated airtime >= %d us\n",
+			__func__, airtime_us);
+	return ret;
+}
+
+int morse_cmd_set_tx_status_flush_timeout(struct morse *mors, u32 timeout_ms)
+{
+	struct morse_cmd_req_get_set_generic_param req;
+	int ret;
+
+	morse_cmd_init(mors, &req.hdr, MORSE_CMD_ID_GET_SET_GENERIC_PARAM, 0, sizeof(req));
+	req.param_id = cpu_to_le32(MORSE_CMD_PARAM_ID_TX_STATUS_FLUSH_TIMEOUT_MS);
+	req.action = cpu_to_le32(MORSE_CMD_PARAM_ACTION_SET);
+	req.flags = 0;
+	req.value = cpu_to_le32(timeout_ms);
+
+	ret = morse_cmd_tx(mors, NULL, (struct morse_cmd_req *)&req, 0, 0, __func__);
+	if (ret == 0)
+		MORSE_DBG(mors, "%s: tx-sts will flush aftera %d ms timeout\n",
+			  __func__, timeout_ms);
 	return ret;
 }

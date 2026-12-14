@@ -12,6 +12,7 @@
 #include <asm/div64.h>
 #include <linux/kernel.h>
 
+#include "fno.h"
 #include "morse.h"
 #include "mac.h"
 #include "s1g_ies.h"
@@ -22,6 +23,7 @@
 #include "vendor_ie.h"
 #include "mac_config.h"
 #include "dot11ah/dot11ah.h"
+#include "dot11ah/s1g_channels_5ghz.h"
 #include "skb_header.h"
 #include "ps.h"
 #include "raw.h"
@@ -50,20 +52,12 @@
 #include "wowlan.h"
 #include "scan_result_cache.h"
 #include "sysfs.h"
+#include "trace.h"
 
 #define RATE(rate100m, _flags) { \
 	.bitrate = (rate100m), \
 	.flags = (_flags), \
 	.hw_value = 0, \
-}
-
-#define CHAN5GHZ(channel, chflags) { \
-	.band = NL80211_BAND_5GHZ, \
-	.center_freq = 5000 + 5 * (channel), \
-	.hw_value = (channel), \
-	.flags = chflags, \
-	.max_antenna_gain = 0, \
-	.max_power = 22, \
 }
 
 #define STA_PRIV_TIMEOUT_MSEC		(2000)
@@ -87,6 +81,53 @@
  * S1G-MCS 10 and 1 spatial stream, limited by PSDU length of 511 octets.
  */
 #define DOT11AH_MAX_PPDU_DUR_US		(27920)
+
+/*
+ * AQL per station, per AC limit once total pending airtime passes the threshold.
+ */
+#define MORSE_AQL_TXQ_LIMIT_LOW_US	(10000)
+
+/*
+ * AQL per station, per AC pending airtime limit, used while total pending airtime is below
+ * MORSE_AQL_THRESHOLD_US. At least one max length PPDU (DOT11AH_MAX_PPDU_DUR_US) and two
+ * TXOPs.
+ */
+#define MORSE_AQL_TXQ_LIMIT_HIGH_US	(S1G_WMM_DEFAULT_TXOP_USECS * 2)
+
+/*
+ * AQL total pending airtime at which each TXQ will switch to the low limit.
+ */
+#define MORSE_AQL_THRESHOLD_US		(MORSE_AQL_TXQ_LIMIT_HIGH_US + S1G_WMM_DEFAULT_TXOP_USECS)
+
+/*
+ * CoDel target sojourn time. This is the max S1G PPDU duration (DOT11AH_MAX_PPDU_DUR_US) plus
+ * preamble, SIFS and BA overhead, rounded up to 32 ms. A queue that persistently holds more than
+ * one max length PPDU of delay is treated as a standing queue, whatever the bandwidth or the
+ * number of stations. The mac80211 default of 20 ms is shorter than one PPDU at 1 MHz.
+ */
+#define MORSE_CODEL_TARGET_US		(32000)
+
+/*
+ * CoDel interval. This must be longer than the time a backlogged station waits between TXQ
+ * turns, so that every interval contains at least one dequeue. Otherwise CoDel drops on every
+ * turn. CoDel target should typically represent 10% of the interval.
+ */
+#define MORSE_CODEL_INTERVAL_US		(300000)
+
+/*
+ * Buffered TX status airtime at which the HW flushes statuses to the host. AQL only
+ * releases a frame's pending airtime when its status arrives, so this bounds how much airtime
+ * the HW can hold back from AQL. This must be balanced against flushing too often and
+ * adding excessive page pressure across the driver/HW interface.
+ */
+#define MORSE_TX_STATUS_FLUSH_AIRTIME_US	(8000)
+
+/*
+ * Max time the HW holds buffered TX statuses before flushing them to the host. This bounds
+ * status delay under light traffic, when MORSE_TX_STATUS_FLUSH_AIRTIME_US may take a long time to
+ * reach.
+ */
+#define MORSE_TX_STATUS_FLUSH_TIMEOUT_MS	(32)
 
 /* Default alpha-2 code */
 #define USER_ASSIGNED_ALPHA "ZZ"
@@ -330,6 +371,9 @@ static bool enable_wiphy = ENABLE_WIPHY_DEFAULT;
 module_param(enable_wiphy, bool, 0644);
 MODULE_PARM_DESC(enable_wiphy, "Enable FullMAC (Wiphy) interface");
 
+static bool enable_fno = ENABLE_FNO_DEFAULT;
+module_param(enable_fno, bool, 0644);
+MODULE_PARM_DESC(enable_fno, "Enable Full Network Offload (ethernet) interface");
 
 /* OCS type */
 uint ocs_type __read_mostly = MORSE_CMD_OCS_TYPE_RAW;
@@ -387,67 +431,7 @@ module_param(enable_pre_assoc_ps, bool, 0644);
 MODULE_PARM_DESC(enable_pre_assoc_ps, "Enable pre-association power save on station interfaces");
 
 
-static struct ieee80211_channel mors_5ghz_channels[] = {
-	/* UNII-1 */
-	CHAN5GHZ(36, 0),
-	CHAN5GHZ(40, 0),
-	CHAN5GHZ(44, 0),
-	CHAN5GHZ(48, 0),
-	/* UNII-2 */
-	CHAN5GHZ(52, 0),
-	CHAN5GHZ(56, 0),
-	CHAN5GHZ(60, 0),
-	CHAN5GHZ(64, 0),
-	CHAN5GHZ(100, 0),
-	CHAN5GHZ(104, 0),
-	CHAN5GHZ(108, 0),
-	CHAN5GHZ(112, 0),
-	CHAN5GHZ(116, 0),
-	CHAN5GHZ(120, 0),
-	CHAN5GHZ(124, 0),
-	CHAN5GHZ(128, 0),
-	CHAN5GHZ(132, 0),
-	CHAN5GHZ(136, 0),
-	/* UNII-3 */
-	CHAN5GHZ(149, 0),
-	CHAN5GHZ(153, 0),
-	CHAN5GHZ(157, 0),
-	CHAN5GHZ(161, 0),
-	CHAN5GHZ(165, 0),
-	CHAN5GHZ(169, 0),
-	CHAN5GHZ(173, 0),
-	CHAN5GHZ(177, 0),
-
-	/* 40MHz mapping */
-	/* UNII-1 */
-	CHAN5GHZ(38, 0),
-	CHAN5GHZ(46, 0),
-	/* UNII-2 */
-	CHAN5GHZ(54, 0),
-	CHAN5GHZ(62, 0),
-	CHAN5GHZ(102, 0),
-	CHAN5GHZ(110, 0),
-	CHAN5GHZ(118, 0),
-	CHAN5GHZ(126, 0),
-	CHAN5GHZ(134, 0),
-	CHAN5GHZ(151, 0),
-	CHAN5GHZ(159, 0),
-	CHAN5GHZ(167, 0),
-	CHAN5GHZ(175, 0),
-
-	/* 80MHz mapping */
-	CHAN5GHZ(42, 0),
-	CHAN5GHZ(58, 0),
-	CHAN5GHZ(106, 0),
-	CHAN5GHZ(122, 0),
-	CHAN5GHZ(155, 0),
-	CHAN5GHZ(171, 0),
-
-	/* 160MHz mapping */
-	CHAN5GHZ(50, 0),
-	CHAN5GHZ(114, 0),
-	CHAN5GHZ(163, 0),
-};
+static s32 morse_mac_set_txpower(struct morse *mors, s32 power);
 
 static struct ieee80211_rate mors_2ghz_rates[] = {
 	RATE(5, 0),
@@ -476,8 +460,8 @@ static struct ieee80211_rate mors_2ghz_rates[] = {
 
 struct ieee80211_supported_band mors_band_5ghz = {
 	.band = NL80211_BAND_5GHZ,
-	.channels = mors_5ghz_channels,
-	.n_channels = ARRAY_SIZE(mors_5ghz_channels),
+	.channels = s1g_channels_5ghz,
+	.n_channels = ARRAY_SIZE(s1g_channels_5ghz),
 	.bitrates = mors_2ghz_rates,
 	.n_bitrates = ARRAY_SIZE(mors_2ghz_rates),
 	.ht_cap = {
@@ -506,11 +490,16 @@ bool is_fullmac_mode(void)
 	return enable_wiphy;
 }
 
+bool is_fno_mode(void)
+{
+	return enable_fno;
+}
 
 /* Returns true if only STA mode is supported */
 static bool is_sta_mode_only(void)
 {
 	if (is_fullmac_mode() ||
+	    is_fno_mode() ||
 	    is_virtual_sta_test_mode())
 		return true;
 
@@ -695,23 +684,50 @@ char *morse_vif_name(struct ieee80211_vif *vif)
 struct morse_persistent_vif_configs *morse_get_vif_conf_from_addr(struct morse *mors,
 		const uint8_t *addr)
 {
-	int vif_id;
+	int id;
 
-	if (!addr)
+	lockdep_assert_held(&mors->persistent_vif_config.lock);
+
+	if (!addr || is_zero_ether_addr(addr) || !mors->persistent_vif_config.configs)
 		return NULL;
 
 	if (is_virtual_sta_test_mode())
 		return NULL;
 
-	for (vif_id = 0; vif_id < mors->max_vifs; vif_id++) {
+	for (id = 0; id < mors->max_vifs; id++) {
 		struct morse_persistent_vif_configs *mors_vif_conf =
-					morse_get_vif_conf_from_id(mors, vif_id);
+					&mors->persistent_vif_config.configs[id];
 
-		if (mors_vif_conf && memcmp(mors_vif_conf->addr, addr, ETH_ALEN) == 0)
+		if (memcmp(mors_vif_conf->addr, addr, ETH_ALEN) == 0)
 			return mors_vif_conf;
 	}
 
 	return NULL;
+}
+
+struct morse_persistent_vif_configs *morse_mac_claim_vif_conf_slot(struct morse *mors,
+		const u8 *addr, enum nl80211_iftype type)
+{
+	struct morse_persistent_vif_configs *configs = mors->persistent_vif_config.configs;
+	struct morse_persistent_vif_configs *mors_vif_conf;
+	int id;
+
+	lockdep_assert_held(&mors->persistent_vif_config.lock);
+
+	if (!addr || !configs || is_virtual_sta_test_mode())
+		return NULL;
+
+	mors_vif_conf = morse_get_vif_conf_from_addr(mors, addr);
+	for (id = 0; !mors_vif_conf && id < mors->max_vifs; id++)
+		if (is_zero_ether_addr(configs[id].addr))
+			mors_vif_conf = &configs[id];
+
+	if (!mors_vif_conf)
+		return NULL;
+
+	ether_addr_copy(mors_vif_conf->addr, addr);
+	mors_vif_conf->type = type;
+	return mors_vif_conf;
 }
 
 #if KERNEL_VERSION(4, 12, 0) <= MAC80211_VERSION_CODE
@@ -763,19 +779,28 @@ morse_mac_save_sta_backup(struct morse *mors, struct morse_vif *mors_vif,
 
 	lockdep_assert_held(&mors_vif->sta_backups.lock);
 
+	/* Overwrite an existing entry if it exists. Otherwise choose a stale or empty slot */
 	for (i = 0; i < ARRAY_SIZE(mors_vif->sta_backups.backups); i++) {
-		if ((mors_vif->sta_backups.backups[i].assoc_req_count == 0 &&
-		    mors_vif->sta_backups.backups[i].reassoc_req_count == 0) ||
-		    time_after(jiffies, mors_vif->sta_backups.backups[i].timeout)) {
-			MORSE_DBG(mors, "Storing STA backup (slot %d) for %pM\n",
-				  i, mors_sta->addr);
-			memcpy(&mors_vif->sta_backups.backups[i], mors_sta, sizeof(*mors_sta));
-			mors_vif->sta_backups.backups[i].timeout =
-			    jiffies + msecs_to_jiffies(STA_PRIV_TIMEOUT_MSEC);
-			return;
+		if (ether_addr_equal_unaligned(mors_vif->sta_backups.backups[i].addr,
+					       mors_sta->addr))
+			break;
+	}
+	if (i == ARRAY_SIZE(mors_vif->sta_backups.backups)) {
+		for (i = 0; i < ARRAY_SIZE(mors_vif->sta_backups.backups); i++) {
+			if (is_zero_ether_addr(mors_vif->sta_backups.backups[i].addr) ||
+			    time_after(jiffies, mors_vif->sta_backups.backups[i].timeout))
+				break;
 		}
 	}
-	MORSE_WARN(mors, "No spare STA backup slot\n");
+	if (i == ARRAY_SIZE(mors_vif->sta_backups.backups)) {
+		MORSE_WARN(mors, "No spare STA backup slot\n");
+		return;
+	}
+
+	MORSE_DBG(mors, "Storing STA backup (slot %d) for %pM\n", i, mors_sta->addr);
+	memcpy(&mors_vif->sta_backups.backups[i], mors_sta, sizeof(*mors_sta));
+	mors_vif->sta_backups.backups[i].timeout =
+	    jiffies + msecs_to_jiffies(STA_PRIV_TIMEOUT_MSEC);
 }
 
 static bool
@@ -790,9 +815,7 @@ morse_mac_restore_sta_backup(struct morse *mors, struct morse_vif *mors_vif,
 
 	spin_lock_bh(&mors_vif->sta_backups.lock);
 	for (i = 0; i < ARRAY_SIZE(mors_vif->sta_backups.backups); i++) {
-		if ((mors_vif->sta_backups.backups[i].assoc_req_count > 0 ||
-			mors_vif->sta_backups.backups[i].reassoc_req_count > 0) &&
-		    ether_addr_equal_unaligned(mors_vif->sta_backups.backups[i].addr, addr)) {
+		if (ether_addr_equal_unaligned(mors_vif->sta_backups.backups[i].addr, addr)) {
 			memcpy(mors_sta, &mors_vif->sta_backups.backups[i], sizeof(*mors_sta));
 			MORSE_INFO(mors, "Retrieving STA backup (slot %d) for %pM\n",
 				   i, mors_sta->addr);
@@ -801,6 +824,7 @@ morse_mac_restore_sta_backup(struct morse *mors, struct morse_vif *mors_vif,
 #ifdef CONFIG_MORSE_RC
 			mors_sta->rc_update_work = saved_rc_update_work;
 			mors_sta->rc.tb = NULL;
+			morse_rc_sta_init_last_best_rate(mors_sta);
 #endif
 			found = true;
 			break;
@@ -966,6 +990,8 @@ bool morse_mac_is_cts_to_self_enabled(void)
 bool morse_mac_is_airtime_fairness_enabled(void)
 {
 	if (enable_wiphy)
+		return false;
+	if (enable_fno)
 		return false;
 
 #if KERNEL_VERSION(5, 10, 0) <= MAC80211_VERSION_CODE
@@ -1783,6 +1809,7 @@ static int morse_mac_process_s1g_caps(struct morse *mors,
 		if (is_reassoc_req)
 			mors_sta->reassoc_req_count++;
 		mors_sta->assoc_req_count++;
+		mors_sta->disconnected = false;
 		if (sta)
 			spin_unlock_bh(&mors_vif->sta_backups.lock);
 	}
@@ -2340,16 +2367,21 @@ static bool is_supported_frame_type(struct ieee80211_hdr *hdr)
 	return is_supported;
 }
 
-static void morse_mac_ops_tx(struct ieee80211_hw *hw,
-			     struct ieee80211_tx_control *control, struct sk_buff *skb)
+static int morse_mac_tx(struct morse *mors,
+			struct ieee80211_tx_control *control,
+			struct sk_buff *skb,
+			enum morse_skb_channel *skb_channel,
+			u32 *airtime)
 {
-	struct morse *mors = hw->priv;
+	int ret;
+	unsigned int len __maybe_unused;
 	struct morse_skbq *mq;
 	struct ieee80211_tx_info *info = IEEE80211_SKB_CB(skb);
 	struct morse_vif *mors_vif = NULL;
 	struct ieee80211_vif *vif = NULL;
-	struct morse_skb_tx_info tx_info = { 0 };
+	union morse_skb_hdr_info skb_hdr_info = { 0 };
 	struct ieee80211_hdr *hdr = (struct ieee80211_hdr *)skb->data;
+	u16 sn __maybe_unused;
 	bool is_mgmt = (hdr && ieee80211_is_mgmt(hdr->frame_control));
 	const int op_bw_mhz = mors->custom_configs.channel_info.op_bw_mhz;
 	int tx_bw_mhz = op_bw_mhz;
@@ -2358,18 +2390,21 @@ static void morse_mac_ops_tx(struct ieee80211_hw *hw,
 	int vif_max_bw_mhz;
 	int sta_max_bw_mhz = 0;
 
+	if (airtime)
+		*airtime = 0;
+
 	if (info && info->control.vif)
 		vif = info->control.vif;
 
 	if (!vif) {
 		MORSE_ERR_RATELIMITED(mors, "%s: vif is null", __func__);
 		ieee80211_free_txskb(mors->hw, skb);
-		return;
+		return -EINVAL;
 	}
 
 	if (hdr && !is_supported_frame_type(hdr)) {
 		ieee80211_free_txskb(mors->hw, skb);
-		return;
+		return -EINVAL;
 	}
 
 	mors_vif = ieee80211_vif_to_morse_vif(vif);
@@ -2387,6 +2422,12 @@ static void morse_mac_ops_tx(struct ieee80211_hw *hw,
 		morse_aggr_check(mors_vif, sta, skb);
 		/* Get the s1g bw limit */
 		mors_sta = (struct morse_sta *)sta->drv_priv;
+		/* A deauth or disassoc sent to the STA means it is really disconnecting. Mark it
+		 * as such to not save a backup of the private data
+		 */
+		if (hdr && (ieee80211_is_deauth(hdr->frame_control) ||
+			    ieee80211_is_disassoc(hdr->frame_control)))
+			mors_sta->disconnected = true;
 		sta_max_bw_mhz = mors_sta->max_bw_mhz;
 
 		if (mors_vif->enable_pv1 && mors_sta->pv1_frame_support && !is_mgmt) {
@@ -2402,7 +2443,7 @@ static void morse_mac_ops_tx(struct ieee80211_hw *hw,
 	} else {
 		MORSE_DBG(mors, "Failed to convert packet to S1G. Dropping..\n");
 		ieee80211_free_txskb(mors->hw, skb);
-		return;
+		return -EINVAL;
 	}
 
 	/* In AP mode, broadcast and multicast frames are sent using the primary bandwidth, to
@@ -2410,7 +2451,7 @@ static void morse_mac_ops_tx(struct ieee80211_hw *hw,
 	 * by stations operating at low bandwidth because of poor reception.
 	 * Mesh and IBSS modes currently do not need to interoperate and prefer full bandwidth.
 	 */
-	if (hdr && vif->type == NL80211_IFTYPE_AP && morse_mac_is_subband_enable()) {
+	if (vif->type == NL80211_IFTYPE_AP && morse_mac_is_subband_enable()) {
 		u8 *da = ieee80211_get_DA(hdr);
 
 		if (is_broadcast_ether_addr(da) ||
@@ -2429,106 +2470,219 @@ static void morse_mac_ops_tx(struct ieee80211_hw *hw,
 	if (sta_max_bw_mhz > 0)
 		tx_bw_mhz = min(tx_bw_mhz, sta_max_bw_mhz);
 
-	morse_mac_fill_tx_info(mors, &tx_info, skb, vif, tx_bw_mhz, sta);
+	morse_mac_fill_tx_info(mors, &skb_hdr_info.tx_info, skb, vif, tx_bw_mhz, sta);
 	morse_skbq_set_mac80211_owned(skb, true);
 
 	/* Function will automatically call tx_status on
 	 * skb if frame should be rescheduled by mac80211 for power save filtering.
 	 */
 	if (morse_mac_tx_ps_filtered_for_sta(mors, skb, sta))
+		return -EINVAL;
+
+	if (is_mgmt) {
+		*skb_channel = MORSE_SKB_CHAN_MGMT;
+		mq = morse_chip_if_mgmt_q(mors);
+	} else {
+		*skb_channel = MORSE_SKB_CHAN_DATA;
+		mq = morse_chip_if_data_q(mors, dot11_tid_to_ac(skb_hdr_info.tx_info.tid));
+	}
+
+	len = skb->len;
+	sn = IEEE80211_SEQ_TO_SN(le16_to_cpu(hdr->seq_ctrl));
+	ret = morse_skbq_skb_tx(mq, &skb, &skb_hdr_info, *skb_channel);
+	if (ret)
+		return ret;
+
+#ifdef MORSE_AIRTIME_REPORTING_SUPPORTED
+	if (airtime) {
+		*airtime = morse_rc_calculate_airtime(skb_hdr_info.tx_info.rates[0].morse_ratecode,
+						      len);
+#ifdef CONFIG_MORSE_TRACE_AIRTIME
+		if (sta)
+			trace_tx_airtime_enqueue(sta->addr, sn, *airtime);
+#endif
+	}
+#endif
+
+	return ret;
+}
+
+static void morse_mac_ops_tx(struct ieee80211_hw *hw,
+			     struct ieee80211_tx_control *control,
+			     struct sk_buff *skb)
+{
+	int ret;
+	enum morse_skb_channel skb_channel;
+	struct morse *mors = hw->priv;
+
+	ret = morse_mac_tx(mors, control, skb, &skb_channel, NULL);
+	if (ret)
 		return;
 
-	if (is_mgmt)
-		mq = mors->cfg->ops->skbq_mgmt_tc_q(mors);
-	else
-		mq = mors->cfg->ops->skbq_tc_q_from_aci(mors, dot11_tid_to_ac(tx_info.tid));
+	if (skb_channel != MORSE_SKB_CHAN_DATA)
+		return; /* Only evaluate queue control on data enqueue */
 
-	morse_skbq_skb_tx(mq, &skb, &tx_info,
-			  (is_mgmt) ? MORSE_SKB_CHAN_MGMT : MORSE_SKB_CHAN_DATA);
+	morse_chip_if_may_stop_tx_queues(mors);
 }
 
 #if KERNEL_VERSION(5, 9, 0) <= MAC80211_VERSION_CODE
-/* The following functions are for airtime fairness */
-static int morse_txq_send(struct morse *mors, struct ieee80211_txq *txq)
+/* The following functions are for the mac80211 pull interface */
+static int morse_txq_schedule(struct morse *mors, u8 aci, int budget, bool *more)
 {
-	struct ieee80211_tx_control control = { };
-
-	control.sta = txq->sta;
-
-	while (!test_bit(MORSE_STATE_FLAG_DATA_QS_STOPPED, &mors->state_flags)) {
-		struct sk_buff *skb = ieee80211_tx_dequeue(mors->hw, txq);
-
-		if (!skb)
-			break;
-
-		morse_mac_ops_tx(mors->hw, &control, skb);
-	}
-
-	return test_bit(MORSE_STATE_FLAG_DATA_QS_STOPPED, &mors->state_flags);
-}
-
-static bool morse_txq_schedule_list(struct morse *mors, enum morse_page_aci aci)
-{
+	int ret;
+	struct ieee80211_hw *hw = mors->hw;
+	enum morse_skb_channel skb_channel;
 	struct ieee80211_txq *txq;
-	bool tx_stopped = false;
+	struct sk_buff *skb;
 
-	do {
-		txq = ieee80211_next_txq(mors->hw, aci);
-		if (!txq)
-			break;
+	ieee80211_txq_schedule_start(hw, aci);
+	while ((budget > 0) && (txq = ieee80211_next_txq(hw, aci))) {
+		struct ieee80211_tx_control control = { };
+		u32 total_airtime = 0;
 
-		tx_stopped = morse_txq_send(mors, txq);
+		control.sta = txq->sta;
+		while ((budget > 0) && (skb = ieee80211_tx_dequeue_ni(hw, txq))) {
+			u32 airtime = 0;
 
-		ieee80211_return_txq(mors->hw, txq, false);
-	} while (!tx_stopped);
+			ret = morse_mac_tx(mors, &control, skb, &skb_channel, &airtime);
+			if (ret) {
+				budget = 0; /* will terminate loop */
+			} else {
+				budget--;
+				total_airtime += airtime;
+			}
 
-	return tx_stopped;
+			/* Limit a scheduling pass to a TXOP. We do this to give other TXQs a
+			 * chance to enqueue, even if there is more in this one.
+			 */
+			if (total_airtime >= S1G_WMM_DEFAULT_TXOP_USECS) {
+				unsigned long frames;
+
+				ieee80211_txq_get_depth(txq, &frames, NULL);
+				if (frames)
+					*more = true;
+				break;
+			}
+		}
+		ieee80211_return_txq(hw, txq, false);
+	}
+	ieee80211_txq_schedule_end(hw, aci);
+
+	return budget;
 }
 
-static bool morse_txq_schedule(struct morse *mors, enum morse_page_aci aci)
+static void morse_txq_pull_work(struct work_struct *work)
 {
-	bool tx_stopped = false;
+	u8 aci;
+	int budget;
+	bool more = false;
+	struct morse *mors = container_of(work, struct morse, txq_pull_work);
 
-	if (aci > MORSE_ACI_VO)
-		return 0;
+	if (!morse_mlme_is_started(mors))
+		return;
 
-	rcu_read_lock();
-
-	ieee80211_txq_schedule_start(mors->hw, aci);
-	tx_stopped = morse_txq_schedule_list(mors, aci);
-	ieee80211_txq_schedule_end(mors->hw, aci);
-
-	rcu_read_unlock();
-
-	return tx_stopped;
-}
-
-static void morse_txq_tasklet(struct tasklet_struct *t)
-{
-	s16 aci;
-	bool tx_stopped;
-	struct morse *mors = from_tasklet(mors, t, tasklet_txq);
+	if (!morse_is_data_tx_allowed(mors))
+		return;
 
 	if (test_bit(MORSE_STATE_FLAG_DATA_QS_STOPPED, &mors->state_flags))
 		return;
 
-	for (aci = MORSE_ACI_VO; aci >= 0; aci--) {
-		tx_stopped = morse_txq_schedule(mors, (enum morse_page_aci)aci);
+	/* Budget is shared across all ACs */
+	budget = morse_chip_if_data_tx_budget(mors);
+	if (budget <= 0)
+		return;
 
-		if (tx_stopped)
-			/* Queues are stopped, probably filled */
-			break;
+	rcu_read_lock();
+	for (aci = IEEE80211_AC_VO; aci < IEEE80211_NUM_ACS && budget > 0; aci++)
+		budget = morse_txq_schedule(mors, aci, budget, &more);
+	rcu_read_unlock();
 
-		if (aci == MORSE_ACI_BE)
-			break;
-	}
+	/* mac80211 gives each TXQ one turn per scheduling round. If a turn was cut
+	 * short and there is budget left, pull again in a new round once the queued chip
+	 * work has run.
+	 */
+	if (more && budget > 0)
+		queue_work(mors->chip_wq, &mors->txq_pull_work);
 }
 
 static void morse_mac_ops_wake_tx_queue(struct ieee80211_hw *hw, struct ieee80211_txq *txq)
 {
 	struct morse *mors = hw->priv;
 
-	tasklet_schedule(&mors->tasklet_txq);
+	queue_work(mors->chip_wq, &mors->txq_pull_work);
+}
+
+static void morse_mac_ops_release_buffered_frames(struct ieee80211_hw *hw,
+						    struct ieee80211_sta *sta,
+						    u16 tids, int num_frames,
+						    enum ieee80211_frame_release_type reason,
+						    bool more_data)
+{
+	struct morse *mors = hw->priv;
+	struct ieee80211_tx_control control = { .sta = sta };
+	struct sk_buff *pending = NULL;
+	bool qs_stopped = false;
+	struct ieee80211_hdr *hdr;
+	struct ieee80211_tx_info *info;
+	u8 *qc;
+	int tid;
+
+	num_frames = min(num_frames, morse_chip_if_data_tx_budget(mors));
+	if (num_frames <= 0 ||
+	    test_bit(MORSE_STATE_FLAG_DATA_QS_STOPPED, &mors->state_flags)) {
+		ieee80211_sta_eosp(sta);
+		return;
+	}
+
+	for (tid = 0; tid < IEEE80211_NUM_TIDS && num_frames > 0; tid++) {
+		struct ieee80211_txq *txq = sta->txq[tid];
+		struct sk_buff *skb;
+
+		if (!(tids & BIT(tid)) || !txq)
+			continue;
+
+		while (num_frames > 0) {
+			if (test_bit(MORSE_STATE_FLAG_DATA_QS_STOPPED, &mors->state_flags)) {
+				qs_stopped = true;
+				break;
+			}
+
+			skb = ieee80211_tx_dequeue(hw, txq);
+			if (!skb)
+				break;
+
+			/* Hold the most recently dequeued frame back until we know whether a
+			 * later one exists, so EOSP only ever lands on the true last frame.
+			 */
+			if (pending) {
+				hdr = (struct ieee80211_hdr *)pending->data;
+				hdr->frame_control |= cpu_to_le16(IEEE80211_FCTL_MOREDATA);
+				morse_mac_ops_tx(hw, &control, pending);
+			}
+			pending = skb;
+			num_frames--;
+		}
+		if (qs_stopped)
+			break;
+	}
+
+	if (!pending) {
+		ieee80211_send_eosp_nullfunc(sta, fls(tids) - 1);
+		return;
+	}
+
+	hdr = (struct ieee80211_hdr *)pending->data;
+	info = IEEE80211_SKB_CB(pending);
+
+	if (ieee80211_is_data_qos(hdr->frame_control)) {
+		qc = ieee80211_get_qos_ctl(hdr);
+		*qc |= IEEE80211_QOS_CTL_EOSP;
+	}
+
+	info->flags |= IEEE80211_TX_STATUS_EOSP | IEEE80211_TX_CTL_REQ_TX_STATUS |
+		       IEEE80211_TX_CTL_NO_PS_BUFFER;
+
+	morse_mac_ops_tx(hw, &control, pending);
 }
 #endif
 
@@ -2637,75 +2791,33 @@ static struct morse_survey_rx_usage_record *morse_survey_get_record(struct morse
 	return NULL;
 }
 
-int morse_mac_traffic_control(struct morse *mors, int interface_id,
-			      bool pause_data_traffic, int sources)
-{
-	int ret = -1;
-	unsigned long *event_flags = &mors->chip_if->event_flags;
-	struct morse_vif *mors_vif;
-	bool sources_includes_twt = (sources & MORSE_CMD_UMAC_TRAFFIC_CONTROL_SOURCE_TWT);
-	struct ieee80211_vif *vif = morse_get_vif_from_vif_id(mors, interface_id);
-
-	if (!vif) {
-		MORSE_WARN_ON(FEATURE_ID_DEFAULT, 1);
-		goto exit;
-	}
-
-	mors_vif = ieee80211_vif_to_morse_vif(vif);
-
-	if (!mors_vif->twt.requester && sources_includes_twt) {
-		/* TWT not supported.. LMAC should not be signalling traffic control */
-		WARN_ONCE(1, "TWT not supported on interface\n");
-		goto exit;
-	}
-
-	if (pause_data_traffic) {
-		set_bit(MORSE_DATA_TRAFFIC_PAUSE_PEND, event_flags);
-		queue_work(mors->chip_wq, &mors->chip_if_work);
-		if (sources_includes_twt)
-			morse_watchdog_pause(mors);
-	} else {
-		set_bit(MORSE_DATA_TRAFFIC_RESUME_PEND, event_flags);
-		queue_work(mors->chip_wq, &mors->chip_if_work);
-		if (sources_includes_twt)
-			morse_watchdog_resume(mors);
-	}
-
-	ret = 0;
-exit:
-	return ret;
-}
-
 void morse_mac_stop_tx_queues(struct morse *mors)
 {
-	int queue;
-
 	if (!morse_mlme_is_started(mors))
 		return;
 
-	/* Wake/Stop mac80211 queues is not needed when using pull interface */
-	if (!morse_mac_is_airtime_fairness_enabled())
-		for (queue = IEEE80211_AC_VO; queue <= IEEE80211_AC_BK; queue++)
-			ieee80211_stop_queue(mors->hw, queue);
-
-	mors->debug.page_stats.queue_stop++;
+	if (morse_mac_is_airtime_fairness_enabled())
+		return;
 
 	set_bit(MORSE_STATE_FLAG_DATA_QS_STOPPED, &mors->state_flags);
+	ieee80211_stop_queues(mors->hw);
+	mors->debug.page_stats.queue_stop++;
 }
 
 void morse_mac_wake_tx_queues(struct morse *mors)
 {
-	int queue;
-
 	if (!morse_mlme_is_started(mors))
 		return;
 
-	/* Wake/Stop mac80211 queues is not needed when using pull interface */
-	if (!morse_mac_is_airtime_fairness_enabled())
-		for (queue = IEEE80211_AC_VO; queue <= IEEE80211_AC_BK; queue++)
-			ieee80211_wake_queue(mors->hw, queue);
+	if (morse_mac_is_airtime_fairness_enabled()) {
+#if KERNEL_VERSION(5, 9, 0) <= MAC80211_VERSION_CODE
+		queue_work(mors->chip_wq, &mors->txq_pull_work);
+#endif
+		return;
+	}
 
 	clear_bit(MORSE_STATE_FLAG_DATA_QS_STOPPED, &mors->state_flags);
+	ieee80211_wake_queues(mors->hw);
 }
 
 int morse_cqm_rssi_notify_event(struct morse *mors, struct ieee80211_vif *vif,
@@ -2802,7 +2914,7 @@ static int set_hw_ignored_s1g_channels(struct ieee80211_hw *hw)
 	struct morse_cmd_resp_get_disabled_channels *resp = NULL;
 	uint resp_len =
 		sizeof(*resp) +
-		sizeof(struct morse_cmd_disabled_channel_entry) * ARRAY_SIZE(mors_5ghz_channels);
+		sizeof(struct morse_cmd_disabled_channel_entry) * ARRAY_SIZE(s1g_channels_5ghz);
 
 	lockdep_assert_held(&mors->lock);
 
@@ -2864,8 +2976,10 @@ static int morse_mac_ops_start(struct ieee80211_hw *hw)
 	    test_and_clear_bit(MORSE_STATE_FLAG_RELOAD_FW_AFTER_START, &mors->state_flags);
 	if (restart_requested) {
 		MORSE_INFO(mors, "FW reload was requested during initialisation\n");
-		ret = morse_watchdog_driver_restart(mors);
-		goto exit;
+		ret = morse_watchdog_restart_sync(mors);
+		if (ret)
+			goto exit;
+		/* Carry on starting: nothing else sets mlme.started on this path */
 	}
 
 	if (morse_mlme_in_reconfig(mors))
@@ -2874,10 +2988,12 @@ static int morse_mac_ops_start(struct ieee80211_hw *hw)
 
 	mors->mlme.started = true;
 
-	/* Read and print FW version */
-	ret = morse_cmd_get_version(mors);
-	if (ret)
-		goto exit;
+	/* Read the FW version using morse_cmd if it's not already set from the host table */
+	if (!morse_firmware_version_is_set(mors)) {
+		ret = morse_cmd_get_version(mors);
+		if (ret)
+			goto exit;
+	}
 
 	/* Retrieve channels from the HW that are unusable */
 	ret = set_hw_ignored_s1g_channels(hw);
@@ -2914,8 +3030,15 @@ static int morse_mac_ops_start(struct ieee80211_hw *hw)
 	mors->state_flags &= MORSE_STATE_FLAG_KEEP_ON_START_MASK;
 
 	/* Enable individual AMPDU statistics to improve MMRC performance. */
-	if (mors->cfg->ampdu_feedback_enabled)
-		morse_cmd_set_ampdu_feedback(mors, true);
+	morse_cmd_set_ampdu_feedback(mors, true);
+
+	if (mors->traffic_control.hw_sources_addr)
+		morse_cmd_set_traffic_control_interrupts(mors, true);
+
+	if (mors->mlme.aql) {
+		morse_cmd_set_tx_status_flush_airtime(mors, MORSE_TX_STATUS_FLUSH_AIRTIME_US);
+		morse_cmd_set_tx_status_flush_timeout(mors, MORSE_TX_STATUS_FLUSH_TIMEOUT_MS);
+	}
 
 exit:
 	mutex_unlock(&mors->lock);
@@ -3385,7 +3508,6 @@ static int morse_mac_vif_init_common(struct ieee80211_hw *hw, struct morse *mors
 {
 	int i;
 	int ret = 0;
-	struct morse_persistent_vif_configs *mors_vif_conf;
 
 	mors_vif->ap = NULL;
 	mors_vif->beaconing_enabled = false;
@@ -3399,11 +3521,11 @@ static int morse_mac_vif_init_common(struct ieee80211_hw *hw, struct morse *mors
 	vif->driver_flags |= IEEE80211_VIF_BEACON_FILTER | IEEE80211_VIF_SUPPORTS_CQM_RSSI;
 
 	if (!morse_mlme_in_reconfig(mors) && !is_virtual_sta_test_mode()) {
-		/* Initialise persistent config if we are not in a reconfig */
+		/* Claim and initialise persistent config if we are not in a reconfig */
 		mutex_lock(&mors->persistent_vif_config.lock);
-		mors_vif_conf = morse_get_vif_conf_from_id(mors, mors_vif->id);
-		if (mors_vif_conf)
-			memcpy(mors_vif_conf->addr, vif->addr, ETH_ALEN);
+		if (!morse_mac_claim_vif_conf_slot(mors, vif->addr, vif->type))
+			MORSE_WARN(mors, "%s: no persistent config slot available for %pM\n",
+				   __func__, vif->addr);
 		mutex_unlock(&mors->persistent_vif_config.lock);
 	}
 
@@ -3625,6 +3747,14 @@ static int morse_mac_ops_add_interface(struct ieee80211_hw *hw, struct ieee80211
 		goto exit;
 	}
 
+	if (morse_mac_is_iface_ap_type(vif) &&
+	    country_codes_are_equal(mors->country, CHANNEL_ALPHA_00)) {
+		MORSE_ERR(mors, "%s: 00 is a passive-scan region, not valid for AP mode\n",
+			  __func__);
+		ret = -EPERM;
+		goto exit;
+	}
+
 	ret = morse_mac_add_interface(mors, mors_vif, vif);
 	if (ret)
 		goto exit;
@@ -3811,17 +3941,6 @@ static void morse_mac_ops_remove_interface(struct ieee80211_hw *hw, struct ieee8
 		goto exit;
 	}
 
-	/* If data TX is stopped, the LMAC will eventually send the
-	 * TWT traffic event to unblock TX on reception of the iface teardown
-	 * command. To be safe, however, explicitly unblock traffic here as well
-	 * to prevent unintended consequences if the to-host unblock event is lost.
-	 */
-	if (vif->type == NL80211_IFTYPE_STATION &&
-	    test_bit(MORSE_STATE_FLAG_DATA_TX_STOPPED, &mors->state_flags)) {
-		set_bit(MORSE_DATA_TRAFFIC_RESUME_PEND, &mors->chip_if->event_flags);
-		queue_work(mors->chip_wq, &mors->chip_if_work);
-	}
-
 	MORSE_INFO(mors, "%s: [id:%d %s]\n", __func__,
 		   mors_vif->id, morse_iftype_to_str(vif->type));
 
@@ -3855,7 +3974,7 @@ static void morse_mac_set_max_txpower(struct morse *mors)
 	mors->tx_max_power_mbm = power_mbm;
 }
 
-s32 morse_mac_set_txpower(struct morse *mors, s32 power_mbm)
+static s32 morse_mac_set_txpower(struct morse *mors, s32 power_mbm)
 {
 	int ret;
 	s32 out_power_mbm;
@@ -4898,6 +5017,7 @@ morse_mac_ops_conf_tx(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
 	struct morse_vif *mors_vif = ieee80211_vif_to_morse_vif(vif);
 
 	mutex_lock(&mors->lock);
+	/* Maps the 802.11 queue to its corresponding HW ACI index */
 	mqp.aci = map_mac80211q_2_morse_aci(queue);
 	mqp.aifs = params->aifs;
 	mqp.cw_max = params->cw_max;
@@ -5126,8 +5246,10 @@ morse_mac_ops_sta_state(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
 	if (sta_added || sta_removed) {
 #ifdef CONFIG_MORSE_RC
 		/* Station created: initialise its deferred rc-update work. */
-		if (sta_added)
+		if (sta_added) {
 			INIT_WORK(&mors_sta->rc_update_work, morse_rc_update_work);
+			morse_rc_sta_init_last_best_rate(mors_sta);
+		}
 
 		/* Station being destroyed: flush any pending/running rc-update work
 		 * before mac80211 frees the sta.
@@ -5160,9 +5282,21 @@ morse_mac_ops_sta_state(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
 	if (old_state > IEEE80211_STA_NONE && new_state <= IEEE80211_STA_NONE) {
 		/* Down transitioning into none state */
 		bool need_vendor_reset = false;
+		bool keep_sta_data;
 
 		spin_lock_bh(&mors_vif->sta_backups.lock);
-		if (mors_sta->assoc_req_count > 1 || mors_sta->reassoc_req_count) {
+		/* hostapd tends to remove and re-add a station each time it handles another
+		 * (re)association request from it, so on an AP keep the station's data unless it
+		 * was explicitly disconnected. Elsewhere keep it only while repeated requests are
+		 * being handled.
+		 */
+		if (vif->type == NL80211_IFTYPE_AP)
+			keep_sta_data = !mors_sta->disconnected;
+		else
+			keep_sta_data = mors_sta->assoc_req_count > 1 ||
+					mors_sta->reassoc_req_count;
+
+		if (keep_sta_data) {
 			mors_sta->tx_ps_filter_en = false;
 			morse_mac_save_sta_backup(mors, mors_vif, mors_sta);
 			need_vendor_reset = true;
@@ -5839,11 +5973,11 @@ static int morse_mac_set_rts_threshold(struct ieee80211_hw *hw,
  *
  * @mors: Global Morse struct
  * @mors_vif: Morse VIF
+ * @mors_vif_conf: Persistent config of the VIF
  */
-static void morse_bss_color_reconfig(struct morse *mors, struct morse_vif *mors_vif)
+static void morse_bss_color_reconfig(struct morse *mors, struct morse_vif *mors_vif,
+				     const struct morse_persistent_vif_configs *mors_vif_conf)
 {
-	struct morse_persistent_vif_configs *mors_vif_conf =
-					morse_get_vif_conf_from_id(mors, mors_vif->id);
 	int ret;
 
 	lockdep_assert_held(&mors->persistent_vif_config.lock);
@@ -5872,7 +6006,7 @@ static void morse_mac_restore_all_vif_conf(struct morse *mors)
 
 	for (vif_id = 0; vif_id < mors->max_vifs; vif_id++) {
 		struct morse_vif *mors_vif;
-		struct morse_persistent_vif_configs *mors_vif_conf;
+		const struct morse_persistent_vif_configs *mors_vif_conf;
 		struct ieee80211_vif *vif = morse_get_vif_from_vif_id(mors, vif_id);
 
 		if (!vif)
@@ -5881,29 +6015,38 @@ static void morse_mac_restore_all_vif_conf(struct morse *mors)
 		mors_vif = ieee80211_vif_to_morse_vif(vif);
 
 		mutex_lock(&mors->persistent_vif_config.lock);
-		mors_vif_conf = morse_get_vif_conf_from_id(mors, vif_id);
-		if (!mors_vif_conf ||
-		    memcmp(mors_vif_conf->addr, vif->addr, ETH_ALEN) != 0) {
+		mors_vif_conf = morse_get_vif_conf_from_addr(mors, vif->addr);
+		if (!mors_vif_conf) {
+			mutex_unlock(&mors->persistent_vif_config.lock);
+			continue;
+		}
+
+		/* VIF type should never change for a given address. If it does, it is likely
+		 * that the vif was deleted and a new one created with the same address.
+		 */
+		if (mors_vif_conf->type != vif->type) {
+			MORSE_WARN(mors, "%s: %pM saved iftype %d != iftype %d, not restoring\n",
+				   __func__, vif->addr, mors_vif_conf->type, vif->type);
 			mutex_unlock(&mors->persistent_vif_config.lock);
 			continue;
 		}
 
 		switch (vif->type) {
 		case NL80211_IFTYPE_AP:
-			morse_bss_stats_reconfig(mors, mors_vif);
+			morse_bss_stats_reconfig(mors, mors_vif, mors_vif_conf);
 			morse_raw_reconfig(mors, mors_vif);
-			morse_bss_color_reconfig(mors, mors_vif);
+			morse_bss_color_reconfig(mors, mors_vif, mors_vif_conf);
 			break;
 		case NL80211_IFTYPE_STATION:
 			/* For AP mode CAC restoration happens during init */
-			morse_cac_reconfig(mors, mors_vif);
-			morse_twt_reconfig(mors, mors_vif);
+			morse_cac_reconfig(mors, mors_vif, mors_vif_conf);
+			morse_twt_reconfig(mors, mors_vif, mors_vif_conf);
 			break;
 		case NL80211_IFTYPE_MESH_POINT:
-			morse_mesh_reconfig(mors, mors_vif);
+			morse_mesh_reconfig(mors, mors_vif, mors_vif_conf);
 			break;
 		case NL80211_IFTYPE_ADHOC:
-			morse_bss_color_reconfig(mors, mors_vif);
+			morse_bss_color_reconfig(mors, mors_vif, mors_vif_conf);
 			break;
 		default:
 			break;
@@ -5942,15 +6085,13 @@ morse_sta_tx_rate_stats(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
 {
 	struct morse_sta *msta = (struct morse_sta *)sta->drv_priv;
 	struct morse *mors = hw->priv;
-	const struct mmrc_table *tb = msta->rc.tb;
 	struct mmrc_rate rate;
 
-	if (!tb || tb->best_tp.rate == MMRC_MCS_UNUSED) {
+	if (!morse_rc_sta_get_last_best_rate(msta, &rate)) {
 		sinfo->filled &= ~BIT_ULL(NL80211_STA_INFO_TX_BITRATE);
 		return;
 	}
 
-	rate = tb->best_tp;
 	sinfo->txrate.mcs = rate.rate;
 	sinfo->txrate.nss = NSS_IDX_TO_NSS(rate.ss);
 	sinfo->txrate.flags = (RATE_INFO_FLAGS_VHT_MCS);
@@ -5983,14 +6124,12 @@ static u32 morse_get_expected_throughput(struct ieee80211_hw *hw, struct ieee802
 {
 	struct morse_sta *msta = (struct morse_sta *)sta->drv_priv;
 	struct morse *mors = hw->priv;
-	const struct mmrc_table *tb = msta->rc.tb;
 	struct mmrc_rate rate;
 	u32 tput;
 
-	if (!tb || tb->best_tp.rate == MMRC_MCS_UNUSED)
+	if (!morse_rc_sta_get_last_best_rate(msta, &rate))
 		return 0;
 
-	rate = tb->best_tp;
 	tput = BPS_TO_KBPS(mmrc_calculate_theoretical_throughput(rate));
 	morse_dbg(FEATURE_ID_RATECONTROL, mors,
 		"%s: Throughput: MCS: %d, BW: %d, GI: %d -> %u\n",
@@ -5998,6 +6137,26 @@ static u32 morse_get_expected_throughput(struct ieee80211_hw *hw, struct ieee802
 
 	return tput;
 }
+
+#ifdef MORSE_AQL_SUPPORTED
+static u32 morse_mac_ops_get_expected_tx_airtime(struct ieee80211_hw *hw,
+						 struct ieee80211_vif *vif,
+						 struct ieee80211_sta *sta,
+						 int len, bool ampdu)
+{
+	struct morse_sta *msta;
+	struct mmrc_rate rate;
+
+	if (!sta)
+		return 0;
+
+	msta = (struct morse_sta *)sta->drv_priv;
+	if (!morse_rc_sta_get_last_best_rate(msta, &rate))
+		return 0;
+
+	return mmrc_calculate_rate_airtime(&rate, len);
+}
+#endif
 #endif
 
 static struct ieee80211_ops mors_ops = {
@@ -6018,6 +6177,9 @@ static struct ieee80211_ops mors_ops = {
 	.ampdu_action = morse_mac_ops_ampdu_action,
 	.rfkill_poll = morse_mac_ops_rfkill_poll,
 	.flush = morse_mac_ops_flush,
+#if KERNEL_VERSION(5, 9, 0) <= MAC80211_VERSION_CODE
+	.release_buffered_frames = morse_mac_ops_release_buffered_frames,
+#endif
 	.get_tsf = morse_mac_ops_get_tsf,
 	.set_tsf = morse_mac_ops_set_tsf,
 	.offset_tsf = morse_mac_ops_offset_tsf,
@@ -6041,6 +6203,9 @@ static struct ieee80211_ops mors_ops = {
 #ifdef CONFIG_MORSE_RC
 	.sta_statistics = morse_sta_tx_rate_stats,
 	.get_expected_throughput = morse_get_expected_throughput,
+#ifdef MORSE_AQL_SUPPORTED
+	.get_expected_tx_airtime = morse_mac_ops_get_expected_tx_airtime,
+#endif
 #endif
 #if KERNEL_VERSION(6, 9, 0) <= MAC80211_VERSION_CODE
 	.add_chanctx = ieee80211_emulate_add_chanctx,
@@ -6183,20 +6348,26 @@ static u32 get_max_mc_frames_after_dtim(struct ieee80211_vif *vif)
 
 void morse_mac_send_buffered_bc(struct ieee80211_vif *vif)
 {
-	u32 count = get_max_mc_frames_after_dtim(vif);
-	struct sk_buff *bc_frame;
+	int ret;
 	struct morse_vif *mors_vif = ieee80211_vif_to_morse_vif(vif);
 	struct morse *mors = morse_vif_to_morse(mors_vif);
+	u32 count = get_max_mc_frames_after_dtim(vif);
 
-	bc_frame = ieee80211_get_buffered_bc(mors->hw, vif);
+	if (test_bit(MORSE_STATE_FLAG_DATA_QS_STOPPED, &mors->state_flags))
+		return;
 
-	while (bc_frame) {
-		morse_mac_ops_tx(mors->hw, NULL, bc_frame);
-		count--;
+	while (count > 0) {
+		enum morse_skb_channel skb_channel;
+		struct sk_buff *bc_frame = ieee80211_get_buffered_bc(mors->hw, vif);
 
-		if (count == 0)
+		if (!bc_frame)
 			break;
-		bc_frame = ieee80211_get_buffered_bc(mors->hw, vif);
+
+		ret = morse_mac_tx(mors, NULL, bc_frame, &skb_channel, NULL);
+		if (ret)
+			break;
+
+		count--;
 	}
 }
 
@@ -6323,8 +6494,8 @@ morse_mac_rx_status(struct morse *mors,
 			msta->avg_rssi = msta->avg_rssi ?
 			    CALC_AVG_RSSI(msta->avg_rssi, rx_status->signal) : rx_status->signal;
 
-#ifdef AIRTIME_REPORTING_SUPPORTED
-			if (morse_mac_is_airtime_fairness_enabled()) {
+#ifdef MORSE_AIRTIME_REPORTING_SUPPORTED
+			if (mors->mlme.atf) {
 				u8 tid;
 				u32 rx_airtime = morse_rc_calculate_airtime(rc, skb->len);
 
@@ -6410,7 +6581,7 @@ morse_mac_rx_status(struct morse *mors,
 int morse_mac_tx_mgmt_frame(struct ieee80211_vif *vif, struct sk_buff *skb)
 {
 	struct morse_vif *mors_vif;
-	struct morse_skb_tx_info tx_info = { 0 };
+	union morse_skb_hdr_info skb_hdr_info = { 0 };
 	struct morse_skbq *mq;
 	struct ieee80211_tx_info *info;
 	int tx_bw_mhz = 1;
@@ -6422,7 +6593,7 @@ int morse_mac_tx_mgmt_frame(struct ieee80211_vif *vif, struct sk_buff *skb)
 	info = IEEE80211_SKB_CB(skb);
 	info->control.vif = vif;
 
-	mq = mors->cfg->ops->skbq_mgmt_tc_q(mors);
+	mq = morse_chip_if_mgmt_q(mors);
 	if (!mq)
 		return -1;
 
@@ -6430,9 +6601,9 @@ int morse_mac_tx_mgmt_frame(struct ieee80211_vif *vif, struct sk_buff *skb)
 	if (morse_mac_pkt_to_s1g(mors, NULL, &skb, &tx_bw_mhz) < 0)
 		return -1;
 
-	morse_fill_tx_info(mors, &tx_info, skb, mors_vif, tx_bw_mhz);
+	morse_fill_tx_info(mors, &skb_hdr_info.tx_info, skb, mors_vif, tx_bw_mhz);
 
-	if (morse_skbq_skb_tx(mq, &skb, &tx_info, MORSE_SKB_CHAN_MGMT))
+	if (morse_skbq_skb_tx(mq, &skb, &skb_hdr_info, MORSE_SKB_CHAN_MGMT))
 		return -1;
 
 	return 0;
@@ -6984,6 +7155,20 @@ static int morse_mac_process_s1g_mgmt_or_beacon(struct morse *mors,
 	if (!is_mgmt && !is_s1g_beacon)
 		return 0;
 
+	/* A deauth or disassoc received from the STA means it is really disconnecting. Mark it as
+	 * such to not save a backup of the private data
+	 */
+	if (ieee80211_is_deauth(fc) || ieee80211_is_disassoc(fc)) {
+		struct ieee80211_sta *sta;
+
+		/* Must be held while finding and dereferencing sta */
+		rcu_read_lock();
+		sta = ieee80211_find_sta(vif, ((struct ieee80211_mgmt *)skb->data)->sa);
+		if (sta)
+			((struct morse_sta *)sta->drv_priv)->disconnected = true;
+		rcu_read_unlock();
+	}
+
 	/* Pre-process protected S1G management frames before parsing */
 	if (ieee80211_is_action(fc) && ieee80211_has_protected(fc))
 		morse_mac_preprocess_s1g_action(mors, vif, skb);
@@ -7323,9 +7508,21 @@ static int morse_mac_config_wiphy(struct morse *mors)
 	wiphy_ext_feature_set(wiphy, NL80211_EXT_FEATURE_SET_SCAN_DWELL);
 	wiphy_ext_feature_set(wiphy, NL80211_EXT_FEATURE_VHT_IBSS);
 
-#ifdef AIRTIME_REPORTING_SUPPORTED
-	if (morse_mac_is_airtime_fairness_enabled())
+	/* Not all kernels / operating modes will support airtime based fairness */
+	mors->mlme.aql = false;
+	mors->mlme.atf = false;
+
+#ifdef MORSE_AIRTIME_REPORTING_SUPPORTED
+	if (morse_mac_is_airtime_fairness_enabled()) {
 		wiphy_ext_feature_set(wiphy, NL80211_EXT_FEATURE_AIRTIME_FAIRNESS);
+		mors->mlme.atf = true;
+	}
+#endif
+#ifdef MORSE_AQL_SUPPORTED
+	if (morse_mac_is_airtime_fairness_enabled()) {
+		wiphy_ext_feature_set(wiphy, NL80211_EXT_FEATURE_AQL);
+		mors->mlme.aql = true;
+	}
 #endif
 
 	comb = kcalloc(1, sizeof(*comb), GFP_KERNEL);
@@ -7442,6 +7639,10 @@ static void morse_mac_config_ieee80211_hw(struct morse *mors, struct ieee80211_h
 			ieee80211_hw_set(hw, PS_NULLFUNC_STACK);
 	}
 
+#ifdef MORSE_MAC80211_S1G_FEATURE_RADIO_SHIM
+	ieee80211_hw_set(hw, HAS_S1G_RADIO_SHIM);
+#endif
+
 #ifdef CONFIG_MORSE_RC
 	ieee80211_hw_set(hw, HAS_RATE_CONTROL);
 #endif
@@ -7490,6 +7691,9 @@ void morse_mac_cleanup_during_restart(struct morse *mors)
 
 		mors_vif = ieee80211_vif_to_morse_vif(vif);
 
+		/* The sysfs node is named after the vif id, which may change on re-add */
+		morse_sysfs_vif_remove(mors, mors_vif);
+
 		/* Restarting the HW will mean that interfaces get reset -
 		 * clear out local references. These will get added again
 		 * during the reconfig after restart.
@@ -7536,7 +7740,15 @@ static int morse_ieee80211_init(struct morse *mors)
 	hw->max_rate_tries = max_rate_tries;
 	hw->vif_data_size = sizeof(struct morse_vif);
 	hw->sta_data_size = sizeof(struct morse_sta);
-
+#ifdef MORSE_AQL_SUPPORTED
+	hw->aql.txq_limit_low = MORSE_AQL_TXQ_LIMIT_LOW_US;
+	hw->aql.txq_limit_high = MORSE_AQL_TXQ_LIMIT_HIGH_US;
+	hw->aql.threshold = MORSE_AQL_THRESHOLD_US;
+#endif
+#ifdef MORSE_MAC80211_S1G_FEATURE_CODEL
+	hw->codel.target_us = MORSE_CODEL_TARGET_US;
+	hw->codel.interval_us = MORSE_CODEL_INTERVAL_US;
+#endif
 #ifdef CONFIG_PM
 	morse_init_wowlan(mors);
 #endif
@@ -7629,11 +7841,8 @@ static void morse_reg_notifier(struct wiphy *wiphy, struct regulatory_request *r
 		}
 	}
 
-	/* If unspecified (ZZ) or world regdom (00), fall back to using the country specified
-	 * by the module parameter
-	 */
-	if (country_codes_are_equal(request->alpha2, "ZZ") ||
-	    country_codes_are_equal(request->alpha2, "00"))
+	/* If unspecified (ZZ), fall back to using the country specified by the module parameter */
+	if (country_codes_are_equal(request->alpha2, "ZZ"))
 		req_cc = country;
 	else
 		req_cc = request->alpha2;
@@ -7672,14 +7881,14 @@ static void morse_mac_deinit(struct morse *mors)
 {
 	struct wiphy *wiphy = mors->wiphy;
 
-	mors->cfg->ops->flush_tx_data(mors);
-	mors->cfg->ops->flush_cmds(mors);
+	morse_chip_if_flush_tx_data(mors);
+	morse_chip_if_flush_cmds(mors);
 	morse_skbq_stale_tx_status_timer_finish(mors);
 	morse_ps_finish(mors);
 
 #if	KERNEL_VERSION(5, 9, 0) <= MAC80211_VERSION_CODE
 	if (morse_mac_is_airtime_fairness_enabled())
-		tasklet_kill(&mors->tasklet_txq);
+		cancel_work_sync(&mors->txq_pull_work);
 #endif
 
 	if (!is_fullmac_mode() && wiphy->iface_combinations) {
@@ -7855,7 +8064,7 @@ static int morse_mac_init(struct morse *mors)
 
 #if KERNEL_VERSION(5, 9, 0) <= MAC80211_VERSION_CODE
 	if (morse_mac_is_airtime_fairness_enabled())
-		tasklet_setup(&mors->tasklet_txq, morse_txq_tasklet);
+		INIT_WORK(&mors->txq_pull_work, morse_txq_pull_work);
 #endif
 
 #ifdef CONFIG_MORSE_HW_TRACE
@@ -7889,6 +8098,8 @@ int morse_mac_register(struct morse *mors)
 	bool mon_initialized = false;
 #endif
 
+	if (enable_fno)
+		return morse_fno_register(mors);
 	/* Pass debug_mask modparam to dot11ah subsystem */
 	morse_dot11ah_debug_init(debug_mask);
 
@@ -8044,6 +8255,8 @@ struct morse *morse_mac_create(size_t priv_size, struct device *dev)
 
 	if (enable_wiphy)
 		mors = morse_wiphy_create(priv_size, dev);
+	else if (enable_fno)
+		mors = morse_fno_create(priv_size);
 	else
 		mors = morse_ieee80211_create(priv_size, dev);
 
@@ -8101,6 +8314,10 @@ void morse_mac_unregister(struct morse *mors)
 	set_bit(MORSE_STATE_FLAG_STOPPING, &mors->state_flags);
 	cancel_work_sync(&mors->recovery.driver_restart);
 
+	if (enable_fno) {
+		morse_fno_deinit(mors);
+		return;
+	}
 
 	morse_led_exit(mors);
 	morse_deinit_debug(mors);
@@ -8133,6 +8350,10 @@ static void morse_ieee80211_destroy(struct morse *mors)
 void morse_mac_destroy(struct morse *mors)
 {
 	morse_coredump_destroy(mors);
+	if (enable_fno) {
+		morse_fno_destroy(mors);
+		return;
+	}
 	scan_result_cache_destroy(mors);
 
 	if (enable_wiphy)

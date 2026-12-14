@@ -182,7 +182,7 @@ void scan_result_cache(struct morse *mors,
 	header.channel = MORSE_SKB_CHAN_MGMT;
 	header.len = cpu_to_le16(rx->len);
 	header.offset = 0;
-	memcpy(&header.rx_status, rx_status, sizeof(header.rx_status));
+	memcpy(&header.u.rx_status, rx_status, sizeof(header.u.rx_status));
 
 	new = dev_alloc_skb(sizeof(header) + rx->len);
 	if (!new) {
@@ -251,7 +251,7 @@ int scan_result_cache_replay(struct morse *mors)
 	if (!mors->scan_res_cache.is_enabled)
 		return 0;
 
-	mq = mors->cfg->ops->skbq_rx_data_q(mors);
+	mq = morse_chip_if_rx_data_q(mors);
 	if (!mq)
 		return 0;
 

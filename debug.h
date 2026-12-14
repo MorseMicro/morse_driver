@@ -1,7 +1,7 @@
 #ifndef _MORSE_DEBUG_H_
 #define _MORSE_DEBUG_H_
 /*
- * Copyright 2017-2023 Morse Micro
+ * Copyright 2017-2026 Morse Micro
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */

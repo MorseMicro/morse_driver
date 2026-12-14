@@ -29,6 +29,7 @@ DECLARE_EVENT_CLASS(morse_u32_evt,
 	TP_printk("%d", __entry->value)
 );
 
+#if defined(CONFIG_MORSE_TRACE_PAGESET) || defined(CONFIG_MORSE_TRACE_HW_IRQ)
 DECLARE_EVENT_CLASS(morse_u32_hex_evt,
 	TP_PROTO(u32 value),
 	TP_ARGS(value),
@@ -36,6 +37,7 @@ DECLARE_EVENT_CLASS(morse_u32_hex_evt,
 	TP_fast_assign(__entry->value = value;),
 	TP_printk("0x%08x", __entry->value)
 );
+#endif
 
 DECLARE_EVENT_CLASS(morse_bus_error,
 	TP_PROTO(const char *op, uint fn, u32 address, uint len, u32 reg_base, u32 reg_bulk,
@@ -88,14 +90,6 @@ DEFINE_EVENT(morse_bus_error, sdio_err,
 	TP_PROTO(const char *op, uint fn, u32 address, uint len, u32 reg_base, u32 reg_bulk,
 		 int ret),
 	TP_ARGS(op, fn, address, len, reg_base, reg_bulk, ret)
-);
-
-DEFINE_EVENT(morse_u32_evt, beacon_tasklet_enter,
-	TP_PROTO(u32 value), TP_ARGS(value)
-);
-
-DEFINE_EVENT(morse_u32_hex_evt, beacon_tasklet_exit,
-	TP_PROTO(u32 value), TP_ARGS(value)
 );
 
 DEFINE_EVENT(morse_u32_evt, hw_stop,
@@ -340,7 +334,7 @@ DEFINE_EVENT(morse_u32_evt, pagesets_stopped_rx_for_beacon_tx,
 DEFINE_EVENT(morse_u32_evt, pagesets_rx,
 	TP_PROTO(u32 value), TP_ARGS(value)
 );
-DEFINE_EVENT(morse_u32_evt, pagesets_stale_tx_flushed,
+DEFINE_EVENT(morse_u32_evt, chip_if_stale_tx_flushed,
 	TP_PROTO(u32 value), TP_ARGS(value)
 );
 DEFINE_EVENT(morse_pagesets_channel, pagesets_tx,
@@ -360,7 +354,7 @@ DEFINE_EVENT(morse_pagesets_channel, pagesets_rx_skbq_enqueue_fail,
 #define trace_pagesets_work_exit(...)
 #define trace_pagesets_stopped_rx_for_beacon_tx(...)
 #define trace_pagesets_rx(...)
-#define trace_pagesets_stale_tx_flushed(...)
+#define trace_chip_if_stale_tx_flushed(...)
 #define trace_pagesets_tx(...)
 #define trace_pagesets_tx_remaining(...)
 #define trace_pagesets_tx_buffers_avail(...)
@@ -477,6 +471,27 @@ DEFINE_EVENT(morse_skbq_channel_event, skbq_tx_status_unknown_channel,
 #define trace_skbq_tx_status_finish(...)
 #define trace_skbq_tx_status_unknown_channel(...)
 #endif /* CONFIG_MORSE_TRACE_SKBQ */
+
+#ifdef CONFIG_MORSE_TRACE_AIRTIME
+DECLARE_EVENT_CLASS(morse_airtime_event,
+	TP_PROTO(const u8 *address, uint sn, uint airtime_us),
+	TP_ARGS(address, sn, airtime_us),
+	TP_STRUCT__entry(__array(u8, address, ETH_ALEN)
+			 __field(uint, sn)
+			 __field(uint, airtime_us)
+	),
+	TP_fast_assign(memcpy(__entry->address, address, ETH_ALEN);
+		       __entry->sn = sn;
+		       __entry->airtime_us = airtime_us;
+	),
+	TP_printk("%pM %u %u", __entry->address, __entry->sn, __entry->airtime_us)
+);
+DEFINE_EVENT(morse_airtime_event, tx_airtime_enqueue,
+	TP_PROTO(const u8 *address, uint sn, uint airtime_us), TP_ARGS(address, sn, airtime_us)
+);
+#else
+#define trace_tx_airtime_enqueue(...)
+#endif /* CONFIG_MORSE_TRACE_AIRTIME */
 #endif
 
 /* we don't want to use include/trace/events */

@@ -1,5 +1,5 @@
 /*
- * Copyright 2022 Morse Micro
+ * Copyright 2022-2026 Morse Micro.
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  *
@@ -34,6 +34,8 @@ static void morse_print_station_stats(void *data, struct ieee80211_sta *sta)
 	u32 last_rx_rate_kbps;
 	struct morse_sta *msta = (struct morse_sta *)sta->drv_priv;
 	struct morse_skb_rx_status *status;
+	struct mmrc_rate rx_rate = {};
+	struct mmrc_rate tx_rate;
 
 	if (!msta) {
 		MORSE_WARN_ON(FEATURE_ID_DEFAULT, 1);
@@ -49,35 +51,31 @@ static void morse_print_station_stats(void *data, struct ieee80211_sta *sta)
 		return;
 	}
 
-	msta->last_sta_rx_rate.guard = morse_ratecode_sgi_get(status->morse_ratecode);
-	msta->last_sta_rx_rate.flags = morse_ratecode_rts_get(status->morse_ratecode);
-	msta->last_sta_rx_rate.rate =
-	    morse_ratecode_mcs_index_get(status->morse_ratecode);
-	msta->last_sta_rx_rate.ss =
-	    morse_ratecode_nss_index_get(status->morse_ratecode);
-	msta->last_sta_rx_rate.bw =
-	    morse_ratecode_bw_index_get(status->morse_ratecode);
+	rx_rate.guard = morse_ratecode_sgi_get(status->morse_ratecode);
+	rx_rate.flags = morse_ratecode_rts_get(status->morse_ratecode);
+	rx_rate.rate = morse_ratecode_mcs_index_get(status->morse_ratecode);
+	rx_rate.ss = morse_ratecode_nss_index_get(status->morse_ratecode);
+	rx_rate.bw = morse_ratecode_bw_index_get(status->morse_ratecode);
+	tx_rate = READ_ONCE(msta->last_tx_rate);
 
-	last_tx_rate_kbps =
-	    BPS_TO_KBPS(mmrc_calculate_theoretical_throughput(msta->last_sta_tx_rate));
-	last_rx_rate_kbps =
-	    BPS_TO_KBPS(mmrc_calculate_theoretical_throughput(msta->last_sta_rx_rate));
+	last_tx_rate_kbps = BPS_TO_KBPS(mmrc_calculate_theoretical_throughput(tx_rate));
+	last_rx_rate_kbps = BPS_TO_KBPS(mmrc_calculate_theoretical_throughput(rx_rate));
 
 	seq_printf(file, "Mesh Peer link %pM\n", msta->addr);
 	seq_printf(file,
-		   "    Last TX PHY rate: %u.%uMbps  MCS: %u BW: %uMHz  NSS: %u  %s\n",
+		   "    Last TX PHY rate: %u.%03uMbps  MCS: %u BW: %uMHz  NSS: %u  %s\n",
 		   last_tx_rate_kbps / 1000, last_tx_rate_kbps % 1000,
-		   msta->last_sta_tx_rate.rate,
-		   morse_ratecode_bw_index_to_s1g_bw_mhz(msta->last_sta_tx_rate.bw),
-		   msta->last_sta_tx_rate.ss,
-		   msta->last_sta_tx_rate.guard ? "short GI" : "long GI");
+		   tx_rate.rate,
+		   morse_ratecode_bw_index_to_s1g_bw_mhz(tx_rate.bw),
+		   tx_rate.ss,
+		   tx_rate.guard ? "short GI" : "long GI");
 	seq_printf(file,
-		   "    Last RX PHY rate: %u.%uMbps  MCS: %u BW: %uMHz  NSS: %u  %s\n",
+		   "    Last RX PHY rate: %u.%03uMbps  MCS: %u BW: %uMHz  NSS: %u  %s\n",
 		   last_rx_rate_kbps / 1000, last_rx_rate_kbps % 1000,
-		   msta->last_sta_rx_rate.rate,
-		   morse_ratecode_bw_index_to_s1g_bw_mhz(msta->last_sta_rx_rate.bw),
-		   msta->last_sta_rx_rate.ss,
-		   msta->last_sta_rx_rate.guard ? "short GI" : "long GI");
+		   rx_rate.rate,
+		   morse_ratecode_bw_index_to_s1g_bw_mhz(rx_rate.bw),
+		   rx_rate.ss,
+		   rx_rate.guard ? "short GI" : "long GI");
 	seq_printf(file, "    RSSI: %d dBm\n", (s8)le16_to_cpu(status->rssi));
 }
 
@@ -201,8 +199,8 @@ static int stats_read(struct seq_file *file, void *data)
 			col_idx++;
 
 			/* Running average TP for this rate */
-			avg_throughput =
-			    rate_stats->sum_throughput / rate_stats->avg_throughput_counter;
+			avg_throughput = rate_stats->avg_throughput_counter ?
+			    rate_stats->sum_throughput / rate_stats->avg_throughput_counter : 0;
 			seq_printf(file, "%2u.%02u ", avg_throughput / 1000000,
 				   avg_throughput % 1000000 / 10000);
 			col_idx++;
@@ -432,13 +430,13 @@ static int stats_csv_read(struct seq_file *file, void *data)
 							       AIRTIME_DISPLAY_PACKET_SIZE_BYTES));
 
 			/* Maximum TP for this rate */
-			seq_printf(file, ",%u.%u",
+			seq_printf(file, ",%u.%02u",
 				   rate_stats->max_throughput / 1000000,
 				   rate_stats->max_throughput % 1000000 / 10000);
 			/* Average TP for this rate */
-			avg_throughput =
-			    rate_stats->sum_throughput / rate_stats->avg_throughput_counter;
-			seq_printf(file, ",%u.%u", avg_throughput / 1000000,
+			avg_throughput = rate_stats->avg_throughput_counter ?
+			    rate_stats->sum_throughput / rate_stats->avg_throughput_counter : 0;
+			seq_printf(file, ",%u.%02u", avg_throughput / 1000000,
 				   avg_throughput % 1000000 / 10000);
 
 			seq_printf(file, ",%u", rate_stats->prob);

@@ -301,10 +301,9 @@ void morse_cac_set_rules(struct morse_vif *mors_vif, struct cac_threshold_change
 	spin_unlock_bh(&cac->lock);
 }
 
-void morse_cac_reconfig(struct morse *mors, struct morse_vif *mors_vif)
+void morse_cac_reconfig(struct morse *mors, struct morse_vif *mors_vif,
+			const struct morse_persistent_vif_configs *mors_vif_conf)
 {
-	struct morse_persistent_vif_configs *mors_vif_conf =
-					morse_get_vif_conf_from_id(mors, mors_vif->id);
 	struct morse_cac *cac = &mors_vif->cac;
 
 	lockdep_assert_held(&mors->persistent_vif_config.lock);
@@ -312,7 +311,7 @@ void morse_cac_reconfig(struct morse *mors, struct morse_vif *mors_vif)
 	if (!mors_vif_conf)
 		return;
 
-	cac->conf = &mors_vif_conf->cac_conf;
+	cac->conf = (struct morse_cac_config *)&mors_vif_conf->cac_conf;
 }
 
 int morse_cac_init(struct morse *mors, struct morse_vif *mors_vif, bool in_reconfig)

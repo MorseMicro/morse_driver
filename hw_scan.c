@@ -531,6 +531,18 @@ static void assign_scan_ssid(struct morse *mors, struct cfg80211_ssid *ssids, in
 }
 
 /**
+ * use_passive_scan - Determine whether a scan must not send probe requests
+ *
+ * @mors: Morse chip struct
+ * @n_ssids: Number of SSIDs in the scan request
+ * Return: true if there are no SSIDs to probe for, or in country 00 where Tx is not allowed
+ */
+static bool use_passive_scan(struct morse *mors, int n_ssids)
+{
+	return n_ssids <= 0 || !strncmp(mors->country, CHANNEL_ALPHA_00, 2);
+}
+
+/**
  * sched_scan_initialise_probe_req - Initialise probe request template for sched scan
  *
  * @params: HW scan params
@@ -1177,10 +1189,13 @@ int morse_ops_hw_scan(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
 	struct morse_hw_scan_params *params;
 	struct ieee80211_channel **chans = hw_req->req.channels;
 	u32 timeout_ms;
+	bool passive;
 
 	mutex_lock(&mors->lock);
 
-	MORSE_HWSCAN_DBG(mors, "%s: state %d\n", __func__, mors->hw_scan.state);
+	MORSE_HWSCAN_DBG(mors, "%s: state %d started %d reconf %d on %d\n", __func__,
+			 mors->hw_scan.state, morse_mlme_is_started(mors),
+			 morse_mlme_in_reconfig(mors), morse_hw_is_on(mors));
 
 	if (!morse_mlme_is_started(mors) || morse_mlme_in_reconfig(mors) || !morse_hw_is_on(mors)) {
 		MORSE_HWSCAN_WARN_RATELIMITED(mors, "%s: device not ready\n", __func__);
@@ -1217,10 +1232,11 @@ int morse_ops_hw_scan(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
 	params = mors->hw_scan.params;
 
 	params->has_directed_ssid = (req->ssids && req->ssids[0].ssid_len > 0);
+	passive = use_passive_scan(mors, req->n_ssids);
 
 	if (req->duration)
 		params->dwell_time_ms = MORSE_TU_TO_MS(req->duration);
-	else if (req->n_ssids == 0)
+	else if (passive)
 		params->dwell_time_ms = MORSE_HWSCAN_DEFAULT_PASSIVE_DWELL_TIME_MS;
 	else
 		params->dwell_time_ms = mors->hw_scan.default_active_dwell_ms;
@@ -1239,7 +1255,7 @@ int morse_ops_hw_scan(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
 	hw_scan_initialise_channel_and_power_lists(params, chans, hw_req->req.n_channels);
 
 	/* Only initialise the probe request template if this is an active scan */
-	if (req->n_ssids > 0) {
+	if (!passive) {
 		ret = hw_scan_initialise_probe_req(params, hw_req);
 		if (ret)
 			MORSE_HWSCAN_ERR(mors, "Failed to init probe req %d\n", ret);
@@ -1473,6 +1489,7 @@ int morse_ops_sched_scan_start(struct ieee80211_hw *hw, struct ieee80211_vif *vi
 	struct morse *mors = hw->priv;
 	struct morse_hw_scan_params *params;
 	struct ieee80211_channel **chans = req->channels;
+	bool passive;
 
 	mutex_lock(&mors->lock);
 
@@ -1505,9 +1522,10 @@ int morse_ops_sched_scan_start(struct ieee80211_hw *hw, struct ieee80211_vif *vi
 
 	params = mors->hw_scan.params;
 	params->has_directed_ssid = (req->ssids && req->ssids[0].ssid_len > 0);
+	passive = use_passive_scan(mors, req->n_ssids);
 
 	/* Scheduled scans do not provide a dwell time - use the default values */
-	if (req->n_ssids == 0)
+	if (passive)
 		params->dwell_time_ms = MORSE_HWSCAN_DEFAULT_PASSIVE_DWELL_TIME_MS;
 	else
 		params->dwell_time_ms = mors->hw_scan.default_active_dwell_ms;
@@ -1526,7 +1544,7 @@ int morse_ops_sched_scan_start(struct ieee80211_hw *hw, struct ieee80211_vif *vi
 	hw_scan_initialise_channel_and_power_lists(params, chans, req->n_channels);
 
 	/* Only initialise the probe request template if this is an active scan */
-	if (req->n_ssids > 0) {
+	if (!passive) {
 		ret = sched_scan_initialise_probe_req(params, req, ies);
 		if (ret)
 			MORSE_HWSCAN_ERR(mors, "Failed to init probe req %d\n", ret);

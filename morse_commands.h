@@ -17,7 +17,7 @@
 #define __sle64 __le64
 
 #define MORSE_CMD_SEMVER_MAJOR 57
-#define MORSE_CMD_SEMVER_MINOR 20
+#define MORSE_CMD_SEMVER_MINOR 31
 #define MORSE_CMD_SEMVER_PATCH 0
 
 #define MORSE_CMD_TYPE_REQ  BIT(0)
@@ -90,6 +90,7 @@ enum morse_cmd_id {
 	MORSE_CMD_ID_BSSID_SET		    = 0x0052,
 	MORSE_CMD_ID_BEACON_OFFLOAD	    = 0x0053,
 	MORSE_CMD_ID_PROBE_RESPONSE_OFFLOAD = 0x0054,
+	MORSE_CMD_ID_HEARTBEAT		    = 0x0057,
 
 	/* Stats commands starting at 0x2000 */
 	MORSE_CMD_ID_HOST_STATS_LOG   = 0x2007,
@@ -100,29 +101,30 @@ enum morse_cmd_id {
 	MORSE_CMD_ID_UPHY_STATS_RESET = 0x200F,
 
 	/* Driver commands starting at 0xA000 */
-	MORSE_CMD_ID_DRIVER_START	    = 0xA000,
-	MORSE_CMD_ID_SET_STA_TYPE	    = 0xA000,
-	MORSE_CMD_ID_SET_ENC_MODE	    = 0xA001,
-	MORSE_CMD_ID_TEST_BA		    = 0xA002,
-	MORSE_CMD_ID_SET_LISTEN_INTERVAL    = 0xA003,
-	MORSE_CMD_ID_SET_AMPDU		    = 0xA004,
-	MORSE_CMD_ID_COREDUMP		    = 0xA006,
-	MORSE_CMD_ID_SET_S1G_OP_CLASS	    = 0xA007,
-	MORSE_CMD_ID_SEND_WAKE_ACTION_FRAME = 0xA008,
-	MORSE_CMD_ID_VENDOR_IE_CONFIG	    = 0xA009,
-	MORSE_CMD_ID_SET_TWT_CONF	    = 0xA010,
-	MORSE_CMD_ID_GET_AVAILABLE_CHANNELS = 0xA011,
-	MORSE_CMD_ID_SET_ECSA_S1G_INFO	    = 0xA012,
-	MORSE_CMD_ID_GET_HW_VERSION	    = 0xA013,
-	MORSE_CMD_ID_CAC		    = 0xA014,
-	MORSE_CMD_ID_DRIVER_SET_DUTY_CYCLE  = 0xA015,
-	MORSE_CMD_ID_MBSSID		    = 0xA016,
-	MORSE_CMD_ID_OCS_DRIVER		    = 0xA017,
-	MORSE_CMD_ID_SET_MESH_CONFIG	    = 0xA018,
-	MORSE_CMD_ID_SET_MCBA_CONF	    = 0xA019,
-	MORSE_CMD_ID_DYNAMIC_PEERING_CONFIG = 0xA020,
-	MORSE_CMD_ID_CONFIG_RAW		    = 0xA021,
-	MORSE_CMD_ID_CONFIG_BSS_STATS	    = 0xA022,
+	MORSE_CMD_ID_DRIVER_START	      = 0xA000,
+	MORSE_CMD_ID_SET_STA_TYPE	      = 0xA000,
+	MORSE_CMD_ID_SET_ENC_MODE	      = 0xA001,
+	MORSE_CMD_ID_TEST_BA		      = 0xA002,
+	MORSE_CMD_ID_SET_LISTEN_INTERVAL      = 0xA003,
+	MORSE_CMD_ID_SET_AMPDU		      = 0xA004,
+	MORSE_CMD_ID_COREDUMP		      = 0xA006,
+	MORSE_CMD_ID_SET_S1G_OP_CLASS	      = 0xA007,
+	MORSE_CMD_ID_SEND_WAKE_ACTION_FRAME   = 0xA008,
+	MORSE_CMD_ID_VENDOR_IE_CONFIG	      = 0xA009,
+	MORSE_CMD_ID_SET_TWT_CONF	      = 0xA010,
+	MORSE_CMD_ID_GET_AVAILABLE_CHANNELS   = 0xA011,
+	MORSE_CMD_ID_SET_ECSA_S1G_INFO	      = 0xA012,
+	MORSE_CMD_ID_GET_HW_VERSION	      = 0xA013,
+	MORSE_CMD_ID_CAC		      = 0xA014,
+	MORSE_CMD_ID_DRIVER_SET_DUTY_CYCLE    = 0xA015,
+	MORSE_CMD_ID_MBSSID		      = 0xA016,
+	MORSE_CMD_ID_OCS_DRIVER		      = 0xA017,
+	MORSE_CMD_ID_SET_MESH_CONFIG	      = 0xA018,
+	MORSE_CMD_ID_SET_MCBA_CONF	      = 0xA019,
+	MORSE_CMD_ID_DYNAMIC_PEERING_CONFIG   = 0xA020,
+	MORSE_CMD_ID_CONFIG_RAW		      = 0xA021,
+	MORSE_CMD_ID_CONFIG_BSS_STATS	      = 0xA022,
+	MORSE_CMD_ID_SET_S1G_PRIM_CHAN_PARAMS = 0xA023,
 	MORSE_CMD_ID_DRIVER_END,
 
 	/* Fullmac commands starting at 0x0800 */
@@ -220,6 +222,7 @@ enum morse_cmd_boot_code {
 	MORSE_CMD_BOOT_CODE_BCF_REGDOM_LEN_INVALID  = 6,
 	MORSE_CMD_BOOT_CODE_BCF_REGDOM_CRC_INVALID  = 7,
 	MORSE_CMD_BOOT_CODE_BCF_PARSE_FAIL	    = 8,
+	MORSE_CMD_BOOT_CODE_BCF_VALUE_UNSUPPORTED   = 9,
 	MORSE_CMD_BOOT_CODE_COMPLETE		    = 255,
 };
 
@@ -2129,6 +2132,71 @@ struct morse_cmd_resp_probe_response_offload {
 } __packed;
 
 /**
+ * Drive the GPIO low for the pulse and release it between pulses. When clear (the default) the GPIO
+ * is driven high for the pulse.
+ */
+#define MORSE_CMD_HEARTBEAT_FLAGS_ACTIVE_LOW BIT(0)
+/** Value reported in the response when no GPIO is configured */
+#define MORSE_CMD_HEARTBEAT_GPIO_NONE -1
+
+/**
+ * enum morse_cmd_heartbeat_opcode - Actions available on the watchdog heartbeat command
+ * @MORSE_CMD_HEARTBEAT_OPCODE_ENABLE: Apply the configuration in the request. Rejected if already
+ *                                     enabled
+ * @MORSE_CMD_HEARTBEAT_OPCODE_GET: Return the active configuration without changing it
+ * @MORSE_CMD_HEARTBEAT_OPCODE_DISABLE: Stop the heartbeat and release the GPIO
+ */
+enum morse_cmd_heartbeat_opcode {
+	MORSE_CMD_HEARTBEAT_OPCODE_ENABLE  = 0,
+	MORSE_CMD_HEARTBEAT_OPCODE_GET	   = 1,
+	MORSE_CMD_HEARTBEAT_OPCODE_DISABLE = 2,
+};
+
+/**
+ * struct morse_cmd_req_heartbeat - request message for HEARTBEAT
+ * @opcode: Action to perform [enum morse_cmd_heartbeat_opcode]
+ * @interval_ms: Maximum gap between two heartbeat pulses, in milliseconds. The actual gap may be
+ *               shorter when the chip is awake for other reasons. Ignored for a get or a disable.
+ * @gpio: GPIO to pulse. Must be within the range supported by the chip and must not already be
+ *        claimed by another firmware feature. Ignored for a get or a disable.
+ * @flags: Configuration flags [MORSE_CMD_HEARTBEAT_FLAGS_*]. Ignored for a get or a disable.
+ * @pulse_width_ms: Pulse width in milliseconds, 0 for the default (1 ms). Ignored for a get or a
+ *                  disable.
+ *
+ * Enable, disable or read back the heartbeat configuration. An enable is rejected while the
+ * heartbeat is already enabled, so changing the interval, GPIO or polarity takes a disable followed
+ * by an enable. The interval, GPIO and polarity are all carried in this one request.
+ */
+struct morse_cmd_req_heartbeat {
+	struct morse_cmd_header hdr;
+	__le32 opcode;
+	__le32 interval_ms;
+	__sle32 gpio;
+	__le32 flags;
+	__le32 pulse_width_ms;
+} __packed;
+
+/**
+ * struct morse_cmd_resp_heartbeat - response message for HEARTBEAT
+ * @interval_ms: Active maximum gap between two pulses in milliseconds, 0 if disabled
+ * @gpio: Active GPIO, -1 if no GPIO is configured
+ * @flags: Active configuration flags [MORSE_CMD_HEARTBEAT_FLAGS_*]
+ * @pulse_count: Number of pulses emitted since the heartbeat was last enabled
+ * @pulse_width_ms: Active pulse width in milliseconds, 0 if disabled
+ *
+ * The heartbeat configuration in force after this command was applied.
+ */
+struct morse_cmd_resp_heartbeat {
+	struct morse_cmd_header hdr;
+	__le32 status;
+	__le32 interval_ms;
+	__sle32 gpio;
+	__le32 flags;
+	__le32 pulse_count;
+	__le32 pulse_width_ms;
+} __packed;
+
+/**
  * struct morse_cmd_req_set_sta_type - request message for SET_STA_TYPE
  */
 struct morse_cmd_req_set_sta_type {
@@ -2638,6 +2706,23 @@ struct morse_cmd_req_config_bss_stats {
 	struct morse_cmd_header hdr;
 	u8 enable;
 	__le32 monitor_window_ms;
+} __packed;
+
+/**
+ * struct morse_cmd_req_set_s1g_prim_chan_params - request message for SET_S1G_PRIM_CHAN_PARAMS
+ */
+struct morse_cmd_req_set_s1g_prim_chan_params {
+	struct morse_cmd_header hdr;
+	u8 bw_mhz;
+	u8 chan_idx;
+} __packed;
+
+/**
+ * struct morse_cmd_resp_set_s1g_prim_chan_params - response message for SET_S1G_PRIM_CHAN_PARAMS
+ */
+struct morse_cmd_resp_set_s1g_prim_chan_params {
+	struct morse_cmd_header hdr;
+	__le32 status;
 } __packed;
 
 /** Maximum length of extra IEs passed to scan request */
@@ -3346,6 +3431,13 @@ enum morse_cmd_slow_clock_mode {
  * @MORSE_CMD_PARAM_ID_SCAN_INTERVAL_LIMIT_S: Maximum interval between scans when reconnecting
  *                                            (FullMAC only).
  * @MORSE_CMD_PARAM_ID_AMPDU_FEEDBACK: Enable/Disable feedback for each MPDU in an AMPDU.
+ * @MORSE_CMD_PARAM_ID_DTIM_EARLY_WAKE: Enable/disable DTIM dynamic early wake for the next TBTT
+ *                                      receive.
+ * @MORSE_CMD_PARAM_ID_TX_STATUS_FLUSH_TIMEOUT_MS: Maximum time that a TX status is held before it
+ *                                                 is flushed.
+ * @MORSE_CMD_PARAM_ID_TX_STATUS_FLUSH_AIRTIME_US: Cumulative airtime (represented by buffered TX
+ *                                                 statuses) that will trigger a flush. Zero to
+ *                                                 disable.
  */
 enum morse_cmd_param_id {
 	MORSE_CMD_PARAM_ID_MAX_TRAFFIC_DELIVERY_WAIT_US	  = 0,
@@ -3384,7 +3476,12 @@ enum morse_cmd_param_id {
 	MORSE_CMD_PARAM_ID_SCAN_INTERVAL_BASE_S		= 35,
 	MORSE_CMD_PARAM_ID_SCAN_INTERVAL_LIMIT_S	= 36,
 	MORSE_CMD_PARAM_ID_AMPDU_FEEDBACK		= 37,
-	MORSE_CMD_PARAM_ID_LAST				= 38,
+	MORSE_CMD_PARAM_ID_TRAFFIC_CONTROL_INT		= 38,
+	MORSE_CMD_PARAM_ID_DTIM_EARLY_WAKE		= 39,
+	MORSE_CMD_PARAM_ID_DROP_GROUP_ADDR_TRAFFIC	= 40,
+	MORSE_CMD_PARAM_ID_TX_STATUS_FLUSH_TIMEOUT_MS	= 41,
+	MORSE_CMD_PARAM_ID_TX_STATUS_FLUSH_AIRTIME_US	= 42,
+	MORSE_CMD_PARAM_ID_LAST				= 43,
 };
 
 /**

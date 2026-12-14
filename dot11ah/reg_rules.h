@@ -11,6 +11,17 @@
 
 #define AUTO_BW	NL80211_RRF_AUTO_BW
 
+/**
+ * morse_reg_alpha_lookup() - Return the generated regulatory domain matching alpha and
+ * channelization scheme. Use morse_reg_domain_lookup(), which also covers "00".
+ *
+ * @alpha: A pointer to a country alpha
+ * @channelization_scheme: Channelization scheme of the country
+ *
+ * Return: Pointer to morse_regdomain, NULL if no match is found
+ */
+const struct morse_regdomain *morse_reg_alpha_lookup(const char *alpha, u32 channelization_scheme);
+
 #define REG_RULE_KHZ(start, end, bw, gain, eirp, reg_flags)	\
 {								\
 	.freq_range.start_freq_khz = start,			\

@@ -13,6 +13,7 @@
 #include "hw.h"
 #include "bus.h"
 #include "firmware.h"
+#include "fno.h"
 #include "mac.h"
 #include "ps.h"
 #include "trace.h"
@@ -50,28 +51,40 @@ static const struct morse_chip_series *chip_series[] = {
 
 static int hw_enable_irq(struct morse *mors, u32 irq, bool enable)
 {
+	int ret;
 	u32 irq_en, irq_en_addr = irq < 32 ? MORSE_REG_INT1_EN(mors) : MORSE_REG_INT2_EN(mors);
 	u32 irq_clr_addr = irq < 32 ? MORSE_REG_INT1_CLR(mors) : MORSE_REG_INT2_CLR(mors);
 	u32 mask = irq < 32 ? (1 << irq) : (1 << (irq - 32));
 
-	morse_reg32_read(mors, irq_en_addr, &irq_en);
+	ret = morse_reg32_read(mors, irq_en_addr, &irq_en);
+	if (ret)
+		return ret;
+
 	if (enable)
 		irq_en |= (mask);
 	else
 		irq_en &= ~(mask);
-	morse_reg32_write(mors, irq_clr_addr, mask);
-	morse_reg32_write(mors, irq_en_addr, irq_en);
+
+	ret = morse_reg32_write(mors, irq_clr_addr, mask);
+	if (ret)
+		return ret;
+
+	ret = morse_reg32_write(mors, irq_en_addr, irq_en);
+	if (ret)
+		return ret;
 
 	return 0;
 }
 
 int morse_hw_irq_enable(struct morse *mors, u32 irq, bool enable)
 {
+	int ret;
+
 	morse_claim_bus(mors);
-	hw_enable_irq(mors, irq, enable);
+	ret = hw_enable_irq(mors, irq, enable);
 	morse_release_bus(mors);
 
-	return 0;
+	return ret;
 }
 
 void morse_hw_stop_work(struct work_struct *work)
@@ -81,24 +94,24 @@ void morse_hw_stop_work(struct work_struct *work)
 	struct morse *mors = container_of(work, struct morse, recovery.hw_stop);
 
 	mutex_lock(&mors->lock);
+	if (!test_and_clear_bit(MORSE_STATE_FLAG_HW_STOP_PENDING, &mors->state_flags))
+		goto exit;
+
 	is_already_stopped = morse_hw_is_stopped(mors);
 	trace_hw_stop(is_already_stopped);
-	if (!is_already_stopped)
-		morse_hw_set_state(mors, MORSE_HW_STATE_STOPPED);
-	mutex_unlock(&mors->lock);
-
 	if (is_already_stopped) {
 		dev_err(mors->dev, "HW already stopped\n");
-		return;
+		goto exit;
 	}
+	morse_hw_set_state(mors, MORSE_HW_STATE_STOPPED);
 
 	dev_err(mors->dev, "HW has stopped%s\n", (hw_reload_after_stop < 0) ? " (ignoring)" : "");
 	if (hw_reload_after_stop < 0)
-		return;
+		goto exit;
 
 	if (!mors->recovery.is_ready) {
 		dev_err(mors->dev, "HW recovery flow is not ready\n");
-		return;
+		goto exit;
 	}
 
 	now = ktime_get_seconds();
@@ -109,15 +122,15 @@ void morse_hw_stop_work(struct work_struct *work)
 		dev_err(mors->dev,
 			"Automatic HW reload aborted due to retry in < %ds\n",
 			hw_reload_after_stop);
-		return;
+		goto exit;
 	}
 
-	mutex_lock(&mors->lock);
 	if (!morse_coredump_new(mors, MORSE_COREDUMP_REASON_CHIP_INDICATED_STOP))
 		set_bit(MORSE_STATE_FLAG_DO_COREDUMP, &mors->state_flags);
 	mors->last_hw_stop = now;
+	morse_watchdog_driver_restart(mors);
+exit:
 	mutex_unlock(&mors->lock);
-	schedule_work(&mors->recovery.driver_restart);
 }
 
 void morse_hw_restart(struct morse *mors)
@@ -131,17 +144,63 @@ void morse_hw_restart(struct morse *mors)
 
 	mors->last_hw_stop = ktime_get_seconds();
 	mutex_unlock(&mors->lock);
-	schedule_work(&mors->recovery.driver_restart);
+	morse_watchdog_driver_restart(mors);
 }
 
 static void to_host_hw_stop_irq_handle(struct morse *mors)
 {
+	set_bit(MORSE_STATE_FLAG_HW_STOP_PENDING, &mors->state_flags);
 	schedule_work(&mors->recovery.hw_stop);
 }
 
 static void morse_hw_headless_done_irq_handle(struct morse *mors)
 {
 	queue_work(mors->chip_wq, &mors->headless.work);
+}
+
+void morse_hw_traffic_control_notify(struct morse *mors, bool pause, u32 sources)
+{
+	unsigned long *flags = &mors->traffic_control.flags;
+
+	WRITE_ONCE(mors->traffic_control.sources, sources);
+
+	/* Only the most recent request is of interest. Clear the opposite request first so
+	 * that a resume followed by a pause (or vice versa) cannot be applied in the wrong
+	 * order by the work handler.
+	 */
+	if (pause) {
+		clear_bit(MORSE_TRAFFIC_CONTROL_HW_TX_ENQUEUE_RESUME, flags);
+		set_bit(MORSE_TRAFFIC_CONTROL_HW_TX_ENQUEUE_PAUSE, flags);
+	} else {
+		clear_bit(MORSE_TRAFFIC_CONTROL_HW_TX_ENQUEUE_PAUSE, flags);
+		set_bit(MORSE_TRAFFIC_CONTROL_HW_TX_ENQUEUE_RESUME, flags);
+	}
+
+	queue_work(mors->chip_wq, &mors->traffic_control.work);
+}
+
+static void morse_hw_traffic_control_irq_handle(struct morse *mors, u32 status)
+{
+	int ret;
+	u32 tc_sources = 0;
+
+	/* Firmware without the sources location in its host table cannot raise these IRQs */
+	if (!mors->traffic_control.hw_sources_addr)
+		return;
+
+	ret = morse_reg32_read(mors, mors->traffic_control.hw_sources_addr, &tc_sources);
+	if (ret) {
+		MORSE_ERR_RATELIMITED(mors, "%s: failed to read tc sources: %d\n", __func__, ret);
+		tc_sources = 0;
+	}
+
+	/* Pause and resume are mutually exclusive; if both are somehow set the resume wins
+	 * as firmware only signals on a state change.
+	 */
+	if (status & MORSE_INT_TRAFFIC_CONTROL_RESUME)
+		morse_hw_traffic_control_notify(mors, false, tc_sources);
+	else if (status & MORSE_INT_TRAFFIC_CONTROL_PAUSE)
+		morse_hw_traffic_control_notify(mors, true, tc_sources);
 }
 
 int morse_hw_irq_handle(struct morse *mors)
@@ -162,6 +221,10 @@ int morse_hw_irq_handle(struct morse *mors)
 
 	if (status1 & MORSE_INT_BEACON_VIF_MASK_ALL)
 		morse_beacon_irq_handle(mors, status1);
+	if (status1 & MORSE_INT_TRAFFIC_CONTROL_MASK)
+		morse_hw_traffic_control_irq_handle(mors, status1);
+	if (status1 & MORSE_INT_FNO_STATUS)
+		morse_fno_status_notify(mors);
 	if (status1 & MORSE_CHIP_IF_IRQ_MASK_ALL)
 		mors->cfg->ops->chip_if_handle_irq(mors, status1);
 	if (status1 & MORSE_INT_HW_STOP_NOTIFICATION)
@@ -198,18 +261,27 @@ int morse_hw_irq_clear(struct morse *mors)
 
 int morse_hw_toggle_aon_latch(struct morse *mors)
 {
+	int ret;
 	u32 address = MORSE_REG_AON_LATCH_ADDR(mors);
 	u32 mask = MORSE_REG_AON_LATCH_MASK(mors);
 	u32 latch = 0;
 
 	if (address) {
 		/* invoke AON latch procedure */
-		morse_reg32_read(mors, address, &latch);
-		morse_reg32_write(mors, address, latch & ~(mask));
+		ret = morse_reg32_read(mors, address, &latch);
+		if (ret)
+			return ret;
+		ret = morse_reg32_write(mors, address, latch & ~(mask));
+		if (ret)
+			return ret;
 		mdelay(5);
-		morse_reg32_write(mors, address, latch | mask);
+		ret = morse_reg32_write(mors, address, latch | mask);
+		if (ret)
+			return ret;
 		mdelay(5);
-		morse_reg32_write(mors, address, latch & ~(mask));
+		ret = morse_reg32_write(mors, address, latch & ~(mask));
+		if (ret)
+			return ret;
 		mdelay(5);
 	}
 
@@ -800,6 +872,8 @@ bool morse_hw_can_detach(const struct morse *mors)
 {
 	bool reattach_allowed = reattach_hw;
 
+	if (is_fno_mode())
+		reattach_allowed = true;
 
 	return reattach_allowed && !morse_hw_is_stopped(mors) && !mors->recovery.ignore_detach;
 }
@@ -807,6 +881,9 @@ bool morse_hw_can_detach(const struct morse *mors)
 int morse_hw_get_attach_config(void)
 {
 	bool keep_ifaces = is_fullmac_mode();
+
+	if (is_fno_mode())
+		keep_ifaces = true;
 	return keep_ifaces ? MORSE_CMD_HEADLESS_CFG_OPTION_KEEP_IFACES : 0;
 }
 
@@ -906,7 +983,7 @@ void morse_hw_clear_aon(struct morse *mors)
 			morse_reg32_write(mors, address, 0x0);
 	}
 
-	morse_hw_toggle_aon_latch(mors);
+	(void)morse_hw_toggle_aon_latch(mors);
 }
 
 int morse_hw_coredump_if_stopped(struct morse *mors)
@@ -937,4 +1014,85 @@ int morse_hw_coredump_if_stopped(struct morse *mors)
 	}
 
 	return ret;
+}
+
+int morse_hw_enable_fno_status_interrupt(struct morse *mors, bool enable)
+{
+	return morse_hw_irq_enable(mors, MORSE_INT_FNO_STATUS_NUM, enable);
+}
+
+int morse_hw_enable_traffic_control_interrupts(struct morse *mors, bool enable)
+{
+	int ret;
+
+	ret = morse_hw_irq_enable(mors, MORSE_INT_TRAFFIC_CONTROL_PAUSE_NUM, enable);
+	if (ret)
+		return ret;
+
+	return morse_hw_irq_enable(mors, MORSE_INT_TRAFFIC_CONTROL_RESUME_NUM, enable);
+}
+
+void morse_hw_traffic_control_reset(struct morse *mors)
+{
+	cancel_work_sync(&mors->traffic_control.work);
+	WRITE_ONCE(mors->traffic_control.flags, 0);
+	WRITE_ONCE(mors->traffic_control.sources, 0);
+
+	if (mors->traffic_control.watchdog_blocked) {
+		morse_watchdog_resume(mors);
+		mors->traffic_control.watchdog_blocked = false;
+	}
+}
+
+void morse_hw_traffic_control_work(struct work_struct *work)
+{
+	struct morse *mors = container_of(work, struct morse, traffic_control.work);
+	unsigned long *flags = &mors->traffic_control.flags;
+	bool pause = test_and_clear_bit(MORSE_TRAFFIC_CONTROL_HW_TX_ENQUEUE_PAUSE, flags);
+	bool resume = test_and_clear_bit(MORSE_TRAFFIC_CONTROL_HW_TX_ENQUEUE_RESUME, flags);
+	u32 tc_sources = READ_ONCE(mors->traffic_control.sources);
+	bool want_blocked;
+
+	if (!morse_hw_is_on(mors))
+		return; /* Don't attempt to interact with device once it becomes unresponsive */
+
+	if (!pause && !resume)
+		return;
+
+	if (pause && resume)
+		MORSE_ERR_RATELIMITED(mors,
+				      "%s: Updates are not being serviced fast enough\n",
+				      __func__);
+
+	if (resume) {
+		clear_bit(MORSE_STATE_FLAG_HW_BLOCKS_TX_ENQUEUE, &mors->state_flags);
+		/* Set the TX_DATA_PEND bit. This will kick the transmission path to
+		 * send any frames pending in the TX buffers, and wake the mac80211
+		 * data Qs if they were previously stopped.
+		 */
+		set_bit(MORSE_TX_DATA_PEND, &mors->chip_if->event_flags);
+		queue_work(mors->chip_wq, &mors->chip_if_work);
+	} else {
+		set_bit(MORSE_STATE_FLAG_HW_BLOCKS_TX_ENQUEUE, &mors->state_flags);
+		/* With TX enqueue blocked the bus may sleep immediately (e.g. TWT), rather
+		 * than waiting out the network activity timeout.
+		 */
+		morse_ps_queue_eval(mors);
+	}
+
+	/* If the HW sends a pause/resume in quick succession, this work item may observe
+	 * both pause and resume bits set at the same time. When this occurs, the pause
+	 * is ignored and the resume bit is acted upon.
+	 * Blocking the watchdog is desirable under TWT-based snooze (as indicated by the
+	 * relevant bit in tc_sources) but we always unblock it upon resume.
+	 */
+	want_blocked = !resume && (tc_sources & MORSE_CMD_UMAC_TRAFFIC_CONTROL_SOURCE_TWT);
+	if (want_blocked) {
+		if (!mors->traffic_control.watchdog_blocked)
+			morse_watchdog_pause(mors);
+	} else {
+		if (mors->traffic_control.watchdog_blocked)
+			morse_watchdog_resume(mors);
+	}
+	mors->traffic_control.watchdog_blocked = want_blocked;
 }

@@ -473,7 +473,7 @@ static void morse_mesh_delayed_probe_tx_worker(struct work_struct *work)
 	struct morse_vif *mors_vif;
 	struct morse_skbq *mq;
 	struct sk_buff *skb;
-	struct morse_skb_tx_info tx_info = { 0 };
+	union morse_skb_hdr_info skb_hdr_info = { 0 };
 	struct ieee80211_sta *sta = NULL;
 	struct ieee80211_vif *vif;
 	struct ieee80211_mgmt *mgmt;
@@ -493,18 +493,18 @@ static void morse_mesh_delayed_probe_tx_worker(struct work_struct *work)
 	if (!mesh)
 		goto out;
 
-	mq = mors->cfg->ops->skbq_mgmt_tc_q(mors);
+	mq = morse_chip_if_mgmt_q(mors);
 	tx_bw_mhz = mors->custom_configs.channel_info.pri_bw_mhz;
 	rcu_read_lock();
 	sta = ieee80211_find_sta_by_ifaddr(mors->hw, mgmt->da, vif->addr);
-	morse_mac_fill_tx_info(mors, &tx_info, skb, vif, tx_bw_mhz, sta);
+	morse_mac_fill_tx_info(mors, &skb_hdr_info.tx_info, skb, vif, tx_bw_mhz, sta);
 	rcu_read_unlock();
 
 	spin_lock_bh(&mesh->delayed_tx_lock);
 	list_del_init(&ctx->node);
 	spin_unlock_bh(&mesh->delayed_tx_lock);
 
-	morse_skbq_skb_tx(mq, &skb, &tx_info, MORSE_SKB_CHAN_MGMT);
+	morse_skbq_skb_tx(mq, &skb, &skb_hdr_info, MORSE_SKB_CHAN_MGMT);
 	/* skb is now owned by tx path or freed on error */
 	ctx->skb = NULL;
 
@@ -812,11 +812,10 @@ int morse_mac_process_mesh_rx_mgmt(struct morse_vif *mors_vif, struct sk_buff *s
 	return 0;
 }
 
-void morse_mesh_reconfig(struct morse *mors, struct morse_vif *mors_vif)
+void morse_mesh_reconfig(struct morse *mors, struct morse_vif *mors_vif,
+			 const struct morse_persistent_vif_configs *mors_vif_conf)
 {
 	struct morse_mesh *mesh = mors_vif->mesh;
-	struct morse_persistent_vif_configs *mors_vif_conf =
-					morse_get_vif_conf_from_id(mors, mors_vif->id);
 	struct morse_mesh_peer_addr_vendor_evt event;
 	struct ieee80211_vif *vif = morse_vif_to_ieee80211_vif(mors_vif);
 	int ret;
@@ -826,7 +825,7 @@ void morse_mesh_reconfig(struct morse *mors, struct morse_vif *mors_vif)
 	if (!mesh || !mors_vif_conf)
 		return;
 
-	mesh->conf = &mors_vif_conf->mesh_conf;
+	mesh->conf = (struct morse_mesh_config *)&mors_vif_conf->mesh_conf;
 	morse_cmd_set_mesh_config(mors_vif, NULL, morse_mlme_in_reconfig(mors));
 
 	eth_broadcast_addr(event.addr);
@@ -887,7 +886,7 @@ int morse_mesh_init(struct morse_vif *mors_vif, bool in_reconfig)
 #else
 	timer_setup(&mesh->mesh_probe_timer, morse_mesh_probe_timer_cb, 0);
 #endif
-	morse_set_max_skb_txq_len(MORSE_MESH_MAX_TXQ_LENGTH);
+	morse_chip_if_set_max_skb_txq_len(MORSE_MESH_MAX_TXQ_LENGTH);
 
 	INIT_LIST_HEAD(&mesh->delayed_tx_list);
 	spin_lock_init(&mesh->delayed_tx_lock);

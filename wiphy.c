@@ -490,13 +490,15 @@ static int morse_wiphy_add_if(struct morse *mors,
 
 	morse_wiphy_inhibit_pre_assoc_ps(mors, true);
 
+	if (mors->traffic_control.hw_sources_addr)
+		morse_cmd_set_traffic_control_interrupts(mors, true);
+
 out:
 	return ret;
 }
 
 static int morse_ndev_open(struct net_device *dev)
 {
-	struct morse_persistent_vif_configs *mors_vif_conf;
 	struct morse_vif *mors_vif = netdev_priv(dev);
 	struct wireless_dev *wdev = &mors_vif->wdev;
 	struct morse *mors = wiphy_priv(wdev->wiphy);
@@ -519,9 +521,9 @@ static int morse_ndev_open(struct net_device *dev)
 
 	if (!is_virtual_sta_test_mode()) {
 		mutex_lock(&mors->persistent_vif_config.lock);
-		mors_vif_conf = morse_get_vif_conf_from_id(mors, mors_vif->id);
-		if (mors_vif_conf)
-			memcpy(mors_vif_conf->addr, dev->dev_addr, ETH_ALEN);
+		if (!morse_mac_claim_vif_conf_slot(mors, dev->dev_addr, wdev->iftype))
+			MORSE_WARN(mors, "%s: no persistent config slot claimed for %pM\n",
+				   __func__, dev->dev_addr);
 		mutex_unlock(&mors->persistent_vif_config.lock);
 	}
 
@@ -613,6 +615,7 @@ static void morse_wiphy_cleanup_scan(struct morse *mors)
 
 static int morse_ndev_close(struct net_device *dev)
 {
+	struct morse_persistent_vif_configs *mors_vif_conf;
 	struct morse_vif *mors_vif = netdev_priv(dev);
 	struct wireless_dev *wdev = &mors_vif->wdev;
 	struct morse *mors = wiphy_priv(wdev->wiphy);
@@ -632,6 +635,13 @@ static int morse_ndev_close(struct net_device *dev)
 	}
 
 	morse_vendor_ie_deinit_interface(mors_vif, false);
+
+	/* Release the persistent config so it can be claimed by address on the next open */
+	mutex_lock(&mors->persistent_vif_config.lock);
+	mors_vif_conf = morse_get_vif_conf_from_addr(mors, dev->dev_addr);
+	if (mors_vif_conf)
+		memset(mors_vif_conf, 0, sizeof(*mors_vif_conf));
+	mutex_unlock(&mors->persistent_vif_config.lock);
 
 	ret = morse_cmd_rm_if(mors, mors_vif->id);
 
@@ -656,8 +666,8 @@ static netdev_tx_t morse_ndev_data_tx(struct sk_buff *skb, struct net_device *de
 	struct morse_skbq *mq;
 	struct morse_vif *mors_vif = netdev_priv(dev);
 	struct morse *mors = wiphy_priv(mors_vif->wdev.wiphy);
-	struct morse_skb_tx_info tx_info = {
-		.flags = cpu_to_le32(MORSE_TX_CONF_FLAGS_FULLMAC_REPORT),
+	union morse_skb_hdr_info skb_hdr_info = {
+		.tx_info.flags = cpu_to_le32(MORSE_TX_CONF_FLAGS_FULLMAC_REPORT),
 	};
 
 	if (!morse_wiphy_is_connected(mors_vif)) {
@@ -666,16 +676,20 @@ static netdev_tx_t morse_ndev_data_tx(struct sk_buff *skb, struct net_device *de
 		return NETDEV_TX_OK;
 	}
 
-	sk_pacing_shift_update(skb->sk, SK_PACING_SHIFT);
+	/* This intentionally differs from SK_PACING_SHIFT */
+	sk_pacing_shift_update(skb->sk, 3);
 
 	skb->priority = cfg80211_classify8021d(skb, NULL);
 	aci = dot11_tid_to_ac(skb->priority);
-	mq = mors->cfg->ops->skbq_tc_q_from_aci(mors, aci);
-	tx_info.tid = skb->priority;
+	mq = morse_chip_if_data_q(mors, aci);
+	skb_hdr_info.tx_info.tid = skb->priority;
 
-	ret = morse_skbq_skb_tx(mq, &skb, &tx_info, MORSE_SKB_CHAN_WIPHY);
+	ret = morse_skbq_skb_tx(mq, &skb, &skb_hdr_info, MORSE_SKB_CHAN_WIPHY);
 	if (ret < 0)
 		goto tx_err;
+
+	/* Pause the netdev queue once the data SKBQs (all ACs) are full */
+	morse_chip_if_may_stop_tx_queues(mors);
 
 	dev->stats.tx_packets++;
 	dev->stats.tx_bytes += skb->len;
@@ -1150,9 +1164,16 @@ static int morse_wiphy_connect(struct wiphy *wiphy, struct net_device *ndev,
 		params.sae_pwd_len = sme->crypto.sae_pwd_len;
 	}
 
+	if (sme->crypto.akm_suites[0] &&
+	    sme->crypto.akm_suites[0] != WLAN_AKM_SUITE_OWE &&
+	    sme->crypto.akm_suites[0] != WLAN_AKM_SUITE_SAE) {
+		ret = -EOPNOTSUPP;
+		goto out;
+	}
+
 	switch (sme->auth_type) {
 	case NL80211_AUTHTYPE_OPEN_SYSTEM:
-		if (sme->crypto.wpa_versions)
+		if (sme->crypto.akm_suites[0] == WLAN_AKM_SUITE_OWE)
 			params.auth_type = MORSE_CMD_CONNECT_AUTH_TYPE_OWE;
 		else
 			params.auth_type = MORSE_CMD_CONNECT_AUTH_TYPE_OPEN;
@@ -1938,11 +1959,16 @@ static int
 morse_wiphy_mgmt_tx(struct wiphy *wiphy,
 		    struct wireless_dev *wdev,
 		    struct cfg80211_mgmt_tx_params *params,
-		    u64 *cookie)
+#if KERNEL_VERSION(7, 3, 0) <= MAC80211_VERSION_CODE
+		    u64 cookie
+#else
+		    u64 *cookie
+#endif
+		    )
 {
 	struct morse *mors = morse_wiphy_to_morse(wiphy);
 	struct morse_buff_skb_header *hdr;
-	struct morse_skb_tx_info tx_info = { 0 };
+	union morse_skb_hdr_info skb_hdr_info = { 0 };
 	struct morse_skbq *mgmt_q;
 	struct sk_buff *skb;
 	u32 flags = 0;
@@ -1952,9 +1978,9 @@ morse_wiphy_mgmt_tx(struct wiphy *wiphy,
 		flags |= MORSE_TX_STATUS_FLAGS_NO_REPORT;
 	else
 		flags |= MORSE_TX_CONF_FLAGS_FULLMAC_REPORT;
-	tx_info.flags = cpu_to_le32(flags);
+	skb_hdr_info.tx_info.flags = cpu_to_le32(flags);
 
-	mgmt_q = mors->cfg->ops->skbq_mgmt_tc_q(mors);
+	mgmt_q = morse_chip_if_mgmt_q(mors);
 	skb = morse_skbq_alloc_skb(mgmt_q, params->len);
 	if (!skb) {
 		ret = -ENOMEM;
@@ -1962,12 +1988,14 @@ morse_wiphy_mgmt_tx(struct wiphy *wiphy,
 	}
 	memcpy(skb->data, params->buf, params->len);
 
-	ret = morse_skbq_skb_tx(mgmt_q, &skb, &tx_info, MORSE_SKB_CHAN_MGMT);
+	ret = morse_skbq_skb_tx(mgmt_q, &skb, &skb_hdr_info, MORSE_SKB_CHAN_MGMT);
 	if (ret < 0)
 		goto tx_err;
 
 	hdr = (struct morse_buff_skb_header *)skb->data;
-	*cookie = le32_to_cpu(hdr->tx_info.pkt_id);
+#if KERNEL_VERSION(7, 3, 0) > MAC80211_VERSION_CODE
+	*cookie = le32_to_cpu(hdr->u.tx_info.pkt_id);
+#endif
 
 	return 0;
 
@@ -2007,7 +2035,12 @@ morse_wiphy_mgmt_frame_register(struct wiphy *wiphy, struct wireless_dev *wdev,
 
 static int morse_wiphy_remain_on_channel(struct wiphy *wiphy, struct wireless_dev *wdev,
 					 struct ieee80211_channel *chan,
-					 unsigned int duration, u64 *cookie
+					 unsigned int duration,
+#if KERNEL_VERSION(7, 3, 0) <= MAC80211_VERSION_CODE
+					 u64 cookie
+#else
+					 u64 *cookie
+#endif
 #if KERNEL_VERSION(7, 2, 0) <= MAC80211_VERSION_CODE
 					 , const u8 *rx_addr
 #endif
@@ -2044,9 +2077,17 @@ static int morse_wiphy_remain_on_channel(struct wiphy *wiphy, struct wireless_de
 		goto out;
 
 	mors_vif->roc.chan_5g = chan;
+#if KERNEL_VERSION(7, 3, 0) <= MAC80211_VERSION_CODE
+	mors_vif->roc.cookie = cookie;
+#else
 	*cookie = ++mors_vif->roc.cookie;
+#endif
 
+#if KERNEL_VERSION(7, 3, 0) <= MAC80211_VERSION_CODE
+	cfg80211_ready_on_channel(wdev, cookie, chan, duration, GFP_KERNEL);
+#else
 	cfg80211_ready_on_channel(wdev, *cookie, chan, duration, GFP_KERNEL);
+#endif
 
 	queue_delayed_work(mors->wiphy_wq, &mors_vif->roc.expired_work,
 			   msecs_to_jiffies(duration));
@@ -2184,6 +2225,12 @@ int morse_wiphy_init(struct morse *mors)
 		WLAN_CIPHER_SUITE_CCMP,
 		WLAN_CIPHER_SUITE_AES_CMAC,
 	};
+#if KERNEL_VERSION(5, 1, 0) <= MAC80211_VERSION_CODE
+	static const u32 morse_wiphy_akm_suites[] = {
+		WLAN_AKM_SUITE_SAE,
+		WLAN_AKM_SUITE_OWE,
+	};
+#endif
 
 	memcpy(wiphy->perm_addr, mors->macaddr, ETH_ALEN);
 
@@ -2197,6 +2244,11 @@ int morse_wiphy_init(struct morse *mors)
 
 	wiphy->cipher_suites = morse_wiphy_cipher_suites;
 	wiphy->n_cipher_suites = ARRAY_SIZE(morse_wiphy_cipher_suites);
+
+#if KERNEL_VERSION(5, 1, 0) <= MAC80211_VERSION_CODE
+	wiphy->akm_suites = morse_wiphy_akm_suites;
+	wiphy->n_akm_suites = ARRAY_SIZE(morse_wiphy_akm_suites);
+#endif
 
 	mors->extra_tx_offset = FULLMAC_EXTRA_TX_OFFSET;
 	mors->rts_allowed = true;
@@ -2642,26 +2694,6 @@ void morse_wiphy_disconnected(struct morse *mors)
 		return;
 
 	queue_work(mors->wiphy_wq, &mors_vif->disconnected_work);
-}
-
-int morse_wiphy_traffic_control(struct morse *mors, bool pause_data_traffic, int sources)
-{
-	unsigned long *event_flags = &mors->chip_if->event_flags;
-	bool sources_includes_twt = (sources & MORSE_CMD_UMAC_TRAFFIC_CONTROL_SOURCE_TWT);
-
-	if (pause_data_traffic) {
-		set_bit(MORSE_DATA_TRAFFIC_PAUSE_PEND, event_flags);
-		queue_work(mors->chip_wq, &mors->chip_if_work);
-		if (sources_includes_twt)
-			morse_watchdog_pause(mors);
-	} else {
-		set_bit(MORSE_DATA_TRAFFIC_RESUME_PEND, event_flags);
-		queue_work(mors->chip_wq, &mors->chip_if_work);
-		if (sources_includes_twt)
-			morse_watchdog_resume(mors);
-	}
-
-	return 0;
 }
 
 void morse_wiphy_stop_tx_queues(struct morse *mors)

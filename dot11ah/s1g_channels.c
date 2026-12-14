@@ -16,7 +16,7 @@
 #include "dot11ah.h"
 #include "tim.h"
 #include "../morse.h"
-#include "s1g_channels_rules.c"
+#include "s1g_channels_gen.h"
 #include "channel_alphas.h"
 
 #define CHANNEL_FLAGS_BW_MASK 0x7c000
@@ -237,14 +237,16 @@ static int s1g_op_chan_pri_chan_to_5g_default(int s1g_op_chan, int s1g_pri_chan)
 static int s1g_op_chan_pri_chan_to_5g_jp(int s1g_op_chan, int s1g_pri_chan)
 {
 	int ht20mhz_offset;
-	/* In the JP regulatory, some primary channels have duplicate
-	 * entries so to get the correct 5g value, the op chan
-	 * must be considered.
+	/* In the JP regulatory, some 1MHz primary channels have duplicate
+	 * entries so to get the correct 5g value, the op chan must be
+	 * considered. 2MHz primaries already map within the op chan, so
+	 * no offset for those.
 	 */
 	if ((s1g_op_chan == 4 ||
 	     s1g_op_chan == 8 ||
 	     s1g_op_chan == 38) &&
-	    s1g_pri_chan != 21) {
+	    s1g_pri_chan != 21 &&
+	    ch_flag_to_chan_bw(morse_dot11ah_channel_get_flags(s1g_pri_chan)) == 1) {
 		ht20mhz_offset = 12;
 	} else {
 		ht20mhz_offset = 0;
@@ -377,8 +379,8 @@ static const struct morse_dot11ah_ch_ops mors_ch_ops_jp = {
 static const struct morse_dot11ah_ch_map mors_au_2020_map = {
 		.alpha = CHANNEL_ALPHA_AU,
 		.ops = &mors_ch_ops_default,
-		.num_mapped_channels = ARRAY_SIZE(au_2020_s1g_channels),
-		.s1g_channels = au_2020_s1g_channels,
+		.num_mapped_channels = ARRAY_SIZE(s1g_channels_au_2020),
+		.s1g_channels = s1g_channels_au_2020,
 		.channelization_scheme = CHANNELIZATION_SCHEME_IEEE80211_2020,
 };
 
@@ -386,8 +388,8 @@ static const struct morse_dot11ah_ch_map mors_au_2020_map = {
 static const struct morse_dot11ah_ch_map mors_au_2024_map = {
 		.alpha = CHANNEL_ALPHA_AU,
 		.ops = &mors_ch_ops_au,
-		.num_mapped_channels = ARRAY_SIZE(au_2024_s1g_channels),
-		.s1g_channels = au_2024_s1g_channels,
+		.num_mapped_channels = ARRAY_SIZE(s1g_channels_au_2024),
+		.s1g_channels = s1g_channels_au_2024,
 		.channelization_scheme = CHANNELIZATION_SCHEME_IEEE80211_2024,
 };
 
@@ -395,8 +397,8 @@ static const struct morse_dot11ah_ch_map mors_au_2024_map = {
 static const struct morse_dot11ah_ch_map mors_au_map = {
 		.alpha = CHANNEL_ALPHA_AU,
 		.ops = &mors_ch_ops_au,
-		.num_mapped_channels = ARRAY_SIZE(au_s1g_channels),
-		.s1g_channels = au_s1g_channels,
+		.num_mapped_channels = ARRAY_SIZE(s1g_channels_au),
+		.s1g_channels = s1g_channels_au,
 		.channelization_scheme = CHANNELIZATION_SCHEME_IEEE80211_REVMF,
 };
 
@@ -404,16 +406,16 @@ static const struct morse_dot11ah_ch_map mors_au_map = {
 static const struct morse_dot11ah_ch_map mors_br_map = {
 		.alpha = CHANNEL_ALPHA_BR,
 		.ops = &mors_ch_ops_default,
-		.num_mapped_channels = ARRAY_SIZE(br_s1g_channels),
-		.s1g_channels = br_s1g_channels,
+		.num_mapped_channels = ARRAY_SIZE(s1g_channels_br),
+		.s1g_channels = s1g_channels_br,
 };
 
 /* NZ map */
 static const struct morse_dot11ah_ch_map mors_nz_map = {
 		.alpha = CHANNEL_ALPHA_NZ,
 		.ops = &mors_ch_ops_default,
-		.num_mapped_channels = ARRAY_SIZE(nz_s1g_channels),
-		.s1g_channels = nz_s1g_channels,
+		.num_mapped_channels = ARRAY_SIZE(s1g_channels_nz),
+		.s1g_channels = s1g_channels_nz,
 		.channelization_scheme = CHANNELIZATION_SCHEME_NONE,
 };
 
@@ -421,8 +423,8 @@ static const struct morse_dot11ah_ch_map mors_nz_map = {
 static const struct morse_dot11ah_ch_map mors_ca_map = {
 		.alpha = CHANNEL_ALPHA_CA,
 		.ops = &mors_ch_ops_default,
-		.num_mapped_channels = ARRAY_SIZE(ca_s1g_channels),
-		.s1g_channels = ca_s1g_channels,
+		.num_mapped_channels = ARRAY_SIZE(s1g_channels_ca),
+		.s1g_channels = s1g_channels_ca,
 		.channelization_scheme = CHANNELIZATION_SCHEME_NONE,
 };
 
@@ -430,8 +432,8 @@ static const struct morse_dot11ah_ch_map mors_ca_map = {
 static const struct morse_dot11ah_ch_map mors_eu_map = {
 		.alpha = CHANNEL_ALPHA_EU,
 		.ops = &mors_ch_ops_default,
-		.num_mapped_channels = ARRAY_SIZE(eu_s1g_channels),
-		.s1g_channels = eu_s1g_channels,
+		.num_mapped_channels = ARRAY_SIZE(s1g_channels_eu),
+		.s1g_channels = s1g_channels_eu,
 		.channelization_scheme = CHANNELIZATION_SCHEME_NONE,
 };
 
@@ -439,8 +441,8 @@ static const struct morse_dot11ah_ch_map mors_eu_map = {
 static const struct morse_dot11ah_ch_map mors_gb_map = {
 		.alpha = CHANNEL_ALPHA_GB,
 		.ops = &mors_ch_ops_default,
-		.num_mapped_channels = ARRAY_SIZE(gb_s1g_channels),
-		.s1g_channels = gb_s1g_channels,
+		.num_mapped_channels = ARRAY_SIZE(s1g_channels_gb),
+		.s1g_channels = s1g_channels_gb,
 		.channelization_scheme = CHANNELIZATION_SCHEME_NONE,
 };
 
@@ -448,8 +450,8 @@ static const struct morse_dot11ah_ch_map mors_gb_map = {
 static const struct morse_dot11ah_ch_map mors_in_map = {
 		.alpha = CHANNEL_ALPHA_IN,
 		.ops = &mors_ch_ops_default,
-		.num_mapped_channels = ARRAY_SIZE(in_s1g_channels),
-		.s1g_channels = in_s1g_channels,
+		.num_mapped_channels = ARRAY_SIZE(s1g_channels_in),
+		.s1g_channels = s1g_channels_in,
 		.channelization_scheme = CHANNELIZATION_SCHEME_NONE,
 };
 
@@ -457,8 +459,8 @@ static const struct morse_dot11ah_ch_map mors_in_map = {
 static const struct morse_dot11ah_ch_map mors_jp_map = {
 		.alpha = CHANNEL_ALPHA_JP,
 		.ops = &mors_ch_ops_jp,
-		.num_mapped_channels = ARRAY_SIZE(jp_s1g_channels),
-		.s1g_channels = jp_s1g_channels,
+		.num_mapped_channels = ARRAY_SIZE(s1g_channels_jp),
+		.s1g_channels = s1g_channels_jp,
 		.channelization_scheme = CHANNELIZATION_SCHEME_NONE,
 };
 
@@ -466,8 +468,8 @@ static const struct morse_dot11ah_ch_map mors_jp_map = {
 static const struct morse_dot11ah_ch_map mors_kr_map = {
 		.alpha = CHANNEL_ALPHA_KR,
 		.ops = &mors_ch_ops_default,
-		.num_mapped_channels = ARRAY_SIZE(kr_s1g_channels),
-		.s1g_channels = kr_s1g_channels,
+		.num_mapped_channels = ARRAY_SIZE(s1g_channels_kr),
+		.s1g_channels = s1g_channels_kr,
 		.channelization_scheme = CHANNELIZATION_SCHEME_NONE,
 };
 
@@ -475,8 +477,8 @@ static const struct morse_dot11ah_ch_map mors_kr_map = {
 static const struct morse_dot11ah_ch_map mors_sg_map = {
 		.alpha = CHANNEL_ALPHA_SG,
 		.ops = &mors_ch_ops_default,
-		.num_mapped_channels = ARRAY_SIZE(sg_s1g_channels),
-		.s1g_channels = sg_s1g_channels,
+		.num_mapped_channels = ARRAY_SIZE(s1g_channels_sg),
+		.s1g_channels = s1g_channels_sg,
 		.channelization_scheme = CHANNELIZATION_SCHEME_NONE,
 };
 
@@ -484,16 +486,16 @@ static const struct morse_dot11ah_ch_map mors_sg_map = {
 static const struct morse_dot11ah_ch_map mors_us_map = {
 		.alpha = CHANNEL_ALPHA_US,
 		.ops = &mors_ch_ops_default,
-		.num_mapped_channels = ARRAY_SIZE(us_s1g_channels),
-		.s1g_channels = us_s1g_channels,
+		.num_mapped_channels = ARRAY_SIZE(s1g_channels_us),
+		.s1g_channels = s1g_channels_us,
 		.channelization_scheme = CHANNELIZATION_SCHEME_NONE,
 };
 
 static const struct morse_dot11ah_ch_map mors_mx_map = {
 		.alpha = CHANNEL_ALPHA_MX,
 		.ops = &mors_ch_ops_default,
-		.num_mapped_channels = ARRAY_SIZE(mx_s1g_channels),
-		.s1g_channels = mx_s1g_channels,
+		.num_mapped_channels = ARRAY_SIZE(s1g_channels_mx),
+		.s1g_channels = s1g_channels_mx,
 		.channelization_scheme = CHANNELIZATION_SCHEME_NONE,
 };
 
@@ -501,8 +503,8 @@ static const struct morse_dot11ah_ch_map mors_mx_map = {
 static const struct morse_dot11ah_ch_map mors_cl_map = {
 		.alpha = CHANNEL_ALPHA_CL,
 		.ops = &mors_ch_ops_au,
-		.num_mapped_channels = ARRAY_SIZE(cl_s1g_channels),
-		.s1g_channels = cl_s1g_channels,
+		.num_mapped_channels = ARRAY_SIZE(s1g_channels_cl),
+		.s1g_channels = s1g_channels_cl,
 		.channelization_scheme = CHANNELIZATION_SCHEME_IEEE80211_REVMF,
 };
 
@@ -510,8 +512,8 @@ static const struct morse_dot11ah_ch_map mors_cl_map = {
 static const struct morse_dot11ah_ch_map mors_ar_map = {
 		.alpha = CHANNEL_ALPHA_AR,
 		.ops = &mors_ch_ops_au,
-		.num_mapped_channels = ARRAY_SIZE(ar_s1g_channels),
-		.s1g_channels = ar_s1g_channels,
+		.num_mapped_channels = ARRAY_SIZE(s1g_channels_ar),
+		.s1g_channels = s1g_channels_ar,
 		.channelization_scheme = CHANNELIZATION_SCHEME_IEEE80211_REVMF,
 };
 
@@ -519,8 +521,8 @@ static const struct morse_dot11ah_ch_map mors_ar_map = {
 static const struct morse_dot11ah_ch_map mors_co_map = {
 		.alpha = CHANNEL_ALPHA_CO,
 		.ops = &mors_ch_ops_au,
-		.num_mapped_channels = ARRAY_SIZE(co_s1g_channels),
-		.s1g_channels = co_s1g_channels,
+		.num_mapped_channels = ARRAY_SIZE(s1g_channels_co),
+		.s1g_channels = s1g_channels_co,
 		.channelization_scheme = CHANNELIZATION_SCHEME_IEEE80211_REVMF,
 };
 
@@ -528,8 +530,8 @@ static const struct morse_dot11ah_ch_map mors_co_map = {
 static const struct morse_dot11ah_ch_map mors_ec_map = {
 		.alpha = CHANNEL_ALPHA_EC,
 		.ops = &mors_ch_ops_au,
-		.num_mapped_channels = ARRAY_SIZE(ec_s1g_channels),
-		.s1g_channels = ec_s1g_channels,
+		.num_mapped_channels = ARRAY_SIZE(s1g_channels_ec),
+		.s1g_channels = s1g_channels_ec,
 		.channelization_scheme = CHANNELIZATION_SCHEME_IEEE80211_REVMF,
 };
 
@@ -537,8 +539,8 @@ static const struct morse_dot11ah_ch_map mors_ec_map = {
 static const struct morse_dot11ah_ch_map mors_ht_map = {
 		.alpha = CHANNEL_ALPHA_HT,
 		.ops = &mors_ch_ops_au,
-		.num_mapped_channels = ARRAY_SIZE(ht_s1g_channels),
-		.s1g_channels = ht_s1g_channels,
+		.num_mapped_channels = ARRAY_SIZE(s1g_channels_ht),
+		.s1g_channels = s1g_channels_ht,
 		.channelization_scheme = CHANNELIZATION_SCHEME_IEEE80211_REVMF,
 };
 
@@ -546,8 +548,8 @@ static const struct morse_dot11ah_ch_map mors_ht_map = {
 static const struct morse_dot11ah_ch_map mors_sv_map = {
 		.alpha = CHANNEL_ALPHA_SV,
 		.ops = &mors_ch_ops_au,
-		.num_mapped_channels = ARRAY_SIZE(sv_s1g_channels),
-		.s1g_channels = sv_s1g_channels,
+		.num_mapped_channels = ARRAY_SIZE(s1g_channels_sv),
+		.s1g_channels = s1g_channels_sv,
 		.channelization_scheme = CHANNELIZATION_SCHEME_IEEE80211_REVMF,
 };
 
@@ -555,8 +557,8 @@ static const struct morse_dot11ah_ch_map mors_sv_map = {
 static const struct morse_dot11ah_ch_map mors_uy_map = {
 		.alpha = CHANNEL_ALPHA_UY,
 		.ops = &mors_ch_ops_au,
-		.num_mapped_channels = ARRAY_SIZE(uy_s1g_channels),
-		.s1g_channels = uy_s1g_channels,
+		.num_mapped_channels = ARRAY_SIZE(s1g_channels_uy),
+		.s1g_channels = s1g_channels_uy,
 		.channelization_scheme = CHANNELIZATION_SCHEME_IEEE80211_REVMF,
 };
 
@@ -564,8 +566,8 @@ static const struct morse_dot11ah_ch_map mors_uy_map = {
 static const struct morse_dot11ah_ch_map mors_ad_map = {
 		.alpha = CHANNEL_ALPHA_AD,
 		.ops = &mors_ch_ops_default,
-		.num_mapped_channels = ARRAY_SIZE(ad_s1g_channels),
-		.s1g_channels = ad_s1g_channels,
+		.num_mapped_channels = ARRAY_SIZE(s1g_channels_ad),
+		.s1g_channels = s1g_channels_ad,
 		.channelization_scheme = CHANNELIZATION_SCHEME_NONE,
 };
 
@@ -573,8 +575,8 @@ static const struct morse_dot11ah_ch_map mors_ad_map = {
 static const struct morse_dot11ah_ch_map mors_al_map = {
 		.alpha = CHANNEL_ALPHA_AL,
 		.ops = &mors_ch_ops_default,
-		.num_mapped_channels = ARRAY_SIZE(al_s1g_channels),
-		.s1g_channels = al_s1g_channels,
+		.num_mapped_channels = ARRAY_SIZE(s1g_channels_al),
+		.s1g_channels = s1g_channels_al,
 		.channelization_scheme = CHANNELIZATION_SCHEME_NONE,
 };
 
@@ -582,8 +584,8 @@ static const struct morse_dot11ah_ch_map mors_al_map = {
 static const struct morse_dot11ah_ch_map mors_at_map = {
 		.alpha = CHANNEL_ALPHA_AT,
 		.ops = &mors_ch_ops_default,
-		.num_mapped_channels = ARRAY_SIZE(at_s1g_channels),
-		.s1g_channels = at_s1g_channels,
+		.num_mapped_channels = ARRAY_SIZE(s1g_channels_at),
+		.s1g_channels = s1g_channels_at,
 		.channelization_scheme = CHANNELIZATION_SCHEME_NONE,
 };
 
@@ -591,8 +593,8 @@ static const struct morse_dot11ah_ch_map mors_at_map = {
 static const struct morse_dot11ah_ch_map mors_ba_map = {
 		.alpha = CHANNEL_ALPHA_BA,
 		.ops = &mors_ch_ops_default,
-		.num_mapped_channels = ARRAY_SIZE(ba_s1g_channels),
-		.s1g_channels = ba_s1g_channels,
+		.num_mapped_channels = ARRAY_SIZE(s1g_channels_ba),
+		.s1g_channels = s1g_channels_ba,
 		.channelization_scheme = CHANNELIZATION_SCHEME_NONE,
 };
 
@@ -600,8 +602,8 @@ static const struct morse_dot11ah_ch_map mors_ba_map = {
 static const struct morse_dot11ah_ch_map mors_bb_map = {
 		.alpha = CHANNEL_ALPHA_BB,
 		.ops = &mors_ch_ops_default,
-		.num_mapped_channels = ARRAY_SIZE(bb_s1g_channels),
-		.s1g_channels = bb_s1g_channels,
+		.num_mapped_channels = ARRAY_SIZE(s1g_channels_bb),
+		.s1g_channels = s1g_channels_bb,
 		.channelization_scheme = CHANNELIZATION_SCHEME_NONE,
 };
 
@@ -609,8 +611,8 @@ static const struct morse_dot11ah_ch_map mors_bb_map = {
 static const struct morse_dot11ah_ch_map mors_be_map = {
 		.alpha = CHANNEL_ALPHA_BE,
 		.ops = &mors_ch_ops_default,
-		.num_mapped_channels = ARRAY_SIZE(be_s1g_channels),
-		.s1g_channels = be_s1g_channels,
+		.num_mapped_channels = ARRAY_SIZE(s1g_channels_be),
+		.s1g_channels = s1g_channels_be,
 		.channelization_scheme = CHANNELIZATION_SCHEME_NONE,
 };
 
@@ -618,8 +620,8 @@ static const struct morse_dot11ah_ch_map mors_be_map = {
 static const struct morse_dot11ah_ch_map mors_bg_map = {
 		.alpha = CHANNEL_ALPHA_BG,
 		.ops = &mors_ch_ops_default,
-		.num_mapped_channels = ARRAY_SIZE(bg_s1g_channels),
-		.s1g_channels = bg_s1g_channels,
+		.num_mapped_channels = ARRAY_SIZE(s1g_channels_bg),
+		.s1g_channels = s1g_channels_bg,
 		.channelization_scheme = CHANNELIZATION_SCHEME_NONE,
 };
 
@@ -627,8 +629,8 @@ static const struct morse_dot11ah_ch_map mors_bg_map = {
 static const struct morse_dot11ah_ch_map mors_bs_map = {
 		.alpha = CHANNEL_ALPHA_BS,
 		.ops = &mors_ch_ops_default,
-		.num_mapped_channels = ARRAY_SIZE(bs_s1g_channels),
-		.s1g_channels = bs_s1g_channels,
+		.num_mapped_channels = ARRAY_SIZE(s1g_channels_bs),
+		.s1g_channels = s1g_channels_bs,
 		.channelization_scheme = CHANNELIZATION_SCHEME_NONE,
 };
 
@@ -636,8 +638,8 @@ static const struct morse_dot11ah_ch_map mors_bs_map = {
 static const struct morse_dot11ah_ch_map mors_bz_map = {
 		.alpha = CHANNEL_ALPHA_BZ,
 		.ops = &mors_ch_ops_default,
-		.num_mapped_channels = ARRAY_SIZE(bz_s1g_channels),
-		.s1g_channels = bz_s1g_channels,
+		.num_mapped_channels = ARRAY_SIZE(s1g_channels_bz),
+		.s1g_channels = s1g_channels_bz,
 		.channelization_scheme = CHANNELIZATION_SCHEME_NONE,
 };
 
@@ -645,8 +647,8 @@ static const struct morse_dot11ah_ch_map mors_bz_map = {
 static const struct morse_dot11ah_ch_map mors_ch_map = {
 		.alpha = CHANNEL_ALPHA_CH,
 		.ops = &mors_ch_ops_default,
-		.num_mapped_channels = ARRAY_SIZE(ch_s1g_channels),
-		.s1g_channels = ch_s1g_channels,
+		.num_mapped_channels = ARRAY_SIZE(s1g_channels_ch),
+		.s1g_channels = s1g_channels_ch,
 		.channelization_scheme = CHANNELIZATION_SCHEME_NONE,
 };
 
@@ -654,8 +656,8 @@ static const struct morse_dot11ah_ch_map mors_ch_map = {
 static const struct morse_dot11ah_ch_map mors_cr_map = {
 		.alpha = CHANNEL_ALPHA_CR,
 		.ops = &mors_ch_ops_default,
-		.num_mapped_channels = ARRAY_SIZE(cr_s1g_channels),
-		.s1g_channels = cr_s1g_channels,
+		.num_mapped_channels = ARRAY_SIZE(s1g_channels_cr),
+		.s1g_channels = s1g_channels_cr,
 		.channelization_scheme = CHANNELIZATION_SCHEME_NONE,
 };
 
@@ -663,8 +665,8 @@ static const struct morse_dot11ah_ch_map mors_cr_map = {
 static const struct morse_dot11ah_ch_map mors_cy_map = {
 		.alpha = CHANNEL_ALPHA_CY,
 		.ops = &mors_ch_ops_default,
-		.num_mapped_channels = ARRAY_SIZE(cy_s1g_channels),
-		.s1g_channels = cy_s1g_channels,
+		.num_mapped_channels = ARRAY_SIZE(s1g_channels_cy),
+		.s1g_channels = s1g_channels_cy,
 		.channelization_scheme = CHANNELIZATION_SCHEME_NONE,
 };
 
@@ -672,8 +674,8 @@ static const struct morse_dot11ah_ch_map mors_cy_map = {
 static const struct morse_dot11ah_ch_map mors_cz_map = {
 		.alpha = CHANNEL_ALPHA_CZ,
 		.ops = &mors_ch_ops_default,
-		.num_mapped_channels = ARRAY_SIZE(cz_s1g_channels),
-		.s1g_channels = cz_s1g_channels,
+		.num_mapped_channels = ARRAY_SIZE(s1g_channels_cz),
+		.s1g_channels = s1g_channels_cz,
 		.channelization_scheme = CHANNELIZATION_SCHEME_NONE,
 };
 
@@ -681,8 +683,8 @@ static const struct morse_dot11ah_ch_map mors_cz_map = {
 static const struct morse_dot11ah_ch_map mors_de_map = {
 		.alpha = CHANNEL_ALPHA_DE,
 		.ops = &mors_ch_ops_default,
-		.num_mapped_channels = ARRAY_SIZE(de_s1g_channels),
-		.s1g_channels = de_s1g_channels,
+		.num_mapped_channels = ARRAY_SIZE(s1g_channels_de),
+		.s1g_channels = s1g_channels_de,
 		.channelization_scheme = CHANNELIZATION_SCHEME_NONE,
 };
 
@@ -690,8 +692,8 @@ static const struct morse_dot11ah_ch_map mors_de_map = {
 static const struct morse_dot11ah_ch_map mors_dk_map = {
 		.alpha = CHANNEL_ALPHA_DK,
 		.ops = &mors_ch_ops_default,
-		.num_mapped_channels = ARRAY_SIZE(dk_s1g_channels),
-		.s1g_channels = dk_s1g_channels,
+		.num_mapped_channels = ARRAY_SIZE(s1g_channels_dk),
+		.s1g_channels = s1g_channels_dk,
 		.channelization_scheme = CHANNELIZATION_SCHEME_NONE,
 };
 
@@ -699,8 +701,8 @@ static const struct morse_dot11ah_ch_map mors_dk_map = {
 static const struct morse_dot11ah_ch_map mors_ee_map = {
 		.alpha = CHANNEL_ALPHA_EE,
 		.ops = &mors_ch_ops_default,
-		.num_mapped_channels = ARRAY_SIZE(ee_s1g_channels),
-		.s1g_channels = ee_s1g_channels,
+		.num_mapped_channels = ARRAY_SIZE(s1g_channels_ee),
+		.s1g_channels = s1g_channels_ee,
 		.channelization_scheme = CHANNELIZATION_SCHEME_NONE,
 };
 
@@ -708,8 +710,8 @@ static const struct morse_dot11ah_ch_map mors_ee_map = {
 static const struct morse_dot11ah_ch_map mors_es_map = {
 		.alpha = CHANNEL_ALPHA_ES,
 		.ops = &mors_ch_ops_default,
-		.num_mapped_channels = ARRAY_SIZE(es_s1g_channels),
-		.s1g_channels = es_s1g_channels,
+		.num_mapped_channels = ARRAY_SIZE(s1g_channels_es),
+		.s1g_channels = s1g_channels_es,
 		.channelization_scheme = CHANNELIZATION_SCHEME_NONE,
 };
 
@@ -717,8 +719,8 @@ static const struct morse_dot11ah_ch_map mors_es_map = {
 static const struct morse_dot11ah_ch_map mors_fi_map = {
 		.alpha = CHANNEL_ALPHA_FI,
 		.ops = &mors_ch_ops_default,
-		.num_mapped_channels = ARRAY_SIZE(fi_s1g_channels),
-		.s1g_channels = fi_s1g_channels,
+		.num_mapped_channels = ARRAY_SIZE(s1g_channels_fi),
+		.s1g_channels = s1g_channels_fi,
 		.channelization_scheme = CHANNELIZATION_SCHEME_NONE,
 };
 
@@ -726,8 +728,8 @@ static const struct morse_dot11ah_ch_map mors_fi_map = {
 static const struct morse_dot11ah_ch_map mors_fr_map = {
 		.alpha = CHANNEL_ALPHA_FR,
 		.ops = &mors_ch_ops_default,
-		.num_mapped_channels = ARRAY_SIZE(fr_s1g_channels),
-		.s1g_channels = fr_s1g_channels,
+		.num_mapped_channels = ARRAY_SIZE(s1g_channels_fr),
+		.s1g_channels = s1g_channels_fr,
 		.channelization_scheme = CHANNELIZATION_SCHEME_NONE,
 };
 
@@ -735,8 +737,8 @@ static const struct morse_dot11ah_ch_map mors_fr_map = {
 static const struct morse_dot11ah_ch_map mors_ge_map = {
 		.alpha = CHANNEL_ALPHA_GE,
 		.ops = &mors_ch_ops_default,
-		.num_mapped_channels = ARRAY_SIZE(ge_s1g_channels),
-		.s1g_channels = ge_s1g_channels,
+		.num_mapped_channels = ARRAY_SIZE(s1g_channels_ge),
+		.s1g_channels = s1g_channels_ge,
 		.channelization_scheme = CHANNELIZATION_SCHEME_NONE,
 };
 
@@ -744,8 +746,8 @@ static const struct morse_dot11ah_ch_map mors_ge_map = {
 static const struct morse_dot11ah_ch_map mors_gf_map = {
 		.alpha = CHANNEL_ALPHA_GF,
 		.ops = &mors_ch_ops_default,
-		.num_mapped_channels = ARRAY_SIZE(gf_s1g_channels),
-		.s1g_channels = gf_s1g_channels,
+		.num_mapped_channels = ARRAY_SIZE(s1g_channels_gf),
+		.s1g_channels = s1g_channels_gf,
 		.channelization_scheme = CHANNELIZATION_SCHEME_NONE,
 };
 
@@ -753,8 +755,8 @@ static const struct morse_dot11ah_ch_map mors_gf_map = {
 static const struct morse_dot11ah_ch_map mors_gr_map = {
 		.alpha = CHANNEL_ALPHA_GR,
 		.ops = &mors_ch_ops_default,
-		.num_mapped_channels = ARRAY_SIZE(gr_s1g_channels),
-		.s1g_channels = gr_s1g_channels,
+		.num_mapped_channels = ARRAY_SIZE(s1g_channels_gr),
+		.s1g_channels = s1g_channels_gr,
 		.channelization_scheme = CHANNELIZATION_SCHEME_NONE,
 };
 
@@ -762,8 +764,8 @@ static const struct morse_dot11ah_ch_map mors_gr_map = {
 static const struct morse_dot11ah_ch_map mors_gy_map = {
 		.alpha = CHANNEL_ALPHA_GY,
 		.ops = &mors_ch_ops_default,
-		.num_mapped_channels = ARRAY_SIZE(gy_s1g_channels),
-		.s1g_channels = gy_s1g_channels,
+		.num_mapped_channels = ARRAY_SIZE(s1g_channels_gy),
+		.s1g_channels = s1g_channels_gy,
 		.channelization_scheme = CHANNELIZATION_SCHEME_NONE,
 };
 
@@ -771,8 +773,8 @@ static const struct morse_dot11ah_ch_map mors_gy_map = {
 static const struct morse_dot11ah_ch_map mors_hn_map = {
 		.alpha = CHANNEL_ALPHA_HN,
 		.ops = &mors_ch_ops_default,
-		.num_mapped_channels = ARRAY_SIZE(hn_s1g_channels),
-		.s1g_channels = hn_s1g_channels,
+		.num_mapped_channels = ARRAY_SIZE(s1g_channels_hn),
+		.s1g_channels = s1g_channels_hn,
 		.channelization_scheme = CHANNELIZATION_SCHEME_NONE,
 };
 
@@ -780,8 +782,8 @@ static const struct morse_dot11ah_ch_map mors_hn_map = {
 static const struct morse_dot11ah_ch_map mors_hr_map = {
 		.alpha = CHANNEL_ALPHA_HR,
 		.ops = &mors_ch_ops_default,
-		.num_mapped_channels = ARRAY_SIZE(hr_s1g_channels),
-		.s1g_channels = hr_s1g_channels,
+		.num_mapped_channels = ARRAY_SIZE(s1g_channels_hr),
+		.s1g_channels = s1g_channels_hr,
 		.channelization_scheme = CHANNELIZATION_SCHEME_NONE,
 };
 
@@ -789,8 +791,8 @@ static const struct morse_dot11ah_ch_map mors_hr_map = {
 static const struct morse_dot11ah_ch_map mors_hu_map = {
 		.alpha = CHANNEL_ALPHA_HU,
 		.ops = &mors_ch_ops_default,
-		.num_mapped_channels = ARRAY_SIZE(hu_s1g_channels),
-		.s1g_channels = hu_s1g_channels,
+		.num_mapped_channels = ARRAY_SIZE(s1g_channels_hu),
+		.s1g_channels = s1g_channels_hu,
 		.channelization_scheme = CHANNELIZATION_SCHEME_NONE,
 };
 
@@ -798,8 +800,8 @@ static const struct morse_dot11ah_ch_map mors_hu_map = {
 static const struct morse_dot11ah_ch_map mors_ie_map = {
 		.alpha = CHANNEL_ALPHA_IE,
 		.ops = &mors_ch_ops_default,
-		.num_mapped_channels = ARRAY_SIZE(ie_s1g_channels),
-		.s1g_channels = ie_s1g_channels,
+		.num_mapped_channels = ARRAY_SIZE(s1g_channels_ie),
+		.s1g_channels = s1g_channels_ie,
 		.channelization_scheme = CHANNELIZATION_SCHEME_NONE,
 };
 
@@ -807,8 +809,8 @@ static const struct morse_dot11ah_ch_map mors_ie_map = {
 static const struct morse_dot11ah_ch_map mors_is_map = {
 		.alpha = CHANNEL_ALPHA_IS,
 		.ops = &mors_ch_ops_default,
-		.num_mapped_channels = ARRAY_SIZE(is_s1g_channels),
-		.s1g_channels = is_s1g_channels,
+		.num_mapped_channels = ARRAY_SIZE(s1g_channels_is),
+		.s1g_channels = s1g_channels_is,
 		.channelization_scheme = CHANNELIZATION_SCHEME_NONE,
 };
 
@@ -816,8 +818,8 @@ static const struct morse_dot11ah_ch_map mors_is_map = {
 static const struct morse_dot11ah_ch_map mors_it_map = {
 		.alpha = CHANNEL_ALPHA_IT,
 		.ops = &mors_ch_ops_default,
-		.num_mapped_channels = ARRAY_SIZE(it_s1g_channels),
-		.s1g_channels = it_s1g_channels,
+		.num_mapped_channels = ARRAY_SIZE(s1g_channels_it),
+		.s1g_channels = s1g_channels_it,
 		.channelization_scheme = CHANNELIZATION_SCHEME_NONE,
 };
 
@@ -825,8 +827,8 @@ static const struct morse_dot11ah_ch_map mors_it_map = {
 static const struct morse_dot11ah_ch_map mors_jm_map = {
 		.alpha = CHANNEL_ALPHA_JM,
 		.ops = &mors_ch_ops_default,
-		.num_mapped_channels = ARRAY_SIZE(jm_s1g_channels),
-		.s1g_channels = jm_s1g_channels,
+		.num_mapped_channels = ARRAY_SIZE(s1g_channels_jm),
+		.s1g_channels = s1g_channels_jm,
 		.channelization_scheme = CHANNELIZATION_SCHEME_NONE,
 };
 
@@ -834,8 +836,8 @@ static const struct morse_dot11ah_ch_map mors_jm_map = {
 static const struct morse_dot11ah_ch_map mors_ke_map = {
 		.alpha = CHANNEL_ALPHA_KE,
 		.ops = &mors_ch_ops_default,
-		.num_mapped_channels = ARRAY_SIZE(ke_s1g_channels),
-		.s1g_channels = ke_s1g_channels,
+		.num_mapped_channels = ARRAY_SIZE(s1g_channels_ke),
+		.s1g_channels = s1g_channels_ke,
 		.channelization_scheme = CHANNELIZATION_SCHEME_NONE,
 };
 
@@ -843,8 +845,8 @@ static const struct morse_dot11ah_ch_map mors_ke_map = {
 static const struct morse_dot11ah_ch_map mors_li_map = {
 		.alpha = CHANNEL_ALPHA_LI,
 		.ops = &mors_ch_ops_default,
-		.num_mapped_channels = ARRAY_SIZE(li_s1g_channels),
-		.s1g_channels = li_s1g_channels,
+		.num_mapped_channels = ARRAY_SIZE(s1g_channels_li),
+		.s1g_channels = s1g_channels_li,
 		.channelization_scheme = CHANNELIZATION_SCHEME_NONE,
 };
 
@@ -852,8 +854,8 @@ static const struct morse_dot11ah_ch_map mors_li_map = {
 static const struct morse_dot11ah_ch_map mors_lt_map = {
 		.alpha = CHANNEL_ALPHA_LT,
 		.ops = &mors_ch_ops_default,
-		.num_mapped_channels = ARRAY_SIZE(lt_s1g_channels),
-		.s1g_channels = lt_s1g_channels,
+		.num_mapped_channels = ARRAY_SIZE(s1g_channels_lt),
+		.s1g_channels = s1g_channels_lt,
 		.channelization_scheme = CHANNELIZATION_SCHEME_NONE,
 };
 
@@ -861,8 +863,8 @@ static const struct morse_dot11ah_ch_map mors_lt_map = {
 static const struct morse_dot11ah_ch_map mors_lu_map = {
 		.alpha = CHANNEL_ALPHA_LU,
 		.ops = &mors_ch_ops_default,
-		.num_mapped_channels = ARRAY_SIZE(lu_s1g_channels),
-		.s1g_channels = lu_s1g_channels,
+		.num_mapped_channels = ARRAY_SIZE(s1g_channels_lu),
+		.s1g_channels = s1g_channels_lu,
 		.channelization_scheme = CHANNELIZATION_SCHEME_NONE,
 };
 
@@ -870,8 +872,8 @@ static const struct morse_dot11ah_ch_map mors_lu_map = {
 static const struct morse_dot11ah_ch_map mors_lv_map = {
 		.alpha = CHANNEL_ALPHA_LV,
 		.ops = &mors_ch_ops_default,
-		.num_mapped_channels = ARRAY_SIZE(lv_s1g_channels),
-		.s1g_channels = lv_s1g_channels,
+		.num_mapped_channels = ARRAY_SIZE(s1g_channels_lv),
+		.s1g_channels = s1g_channels_lv,
 		.channelization_scheme = CHANNELIZATION_SCHEME_NONE,
 };
 
@@ -879,8 +881,8 @@ static const struct morse_dot11ah_ch_map mors_lv_map = {
 static const struct morse_dot11ah_ch_map mors_mc_map = {
 		.alpha = CHANNEL_ALPHA_MC,
 		.ops = &mors_ch_ops_default,
-		.num_mapped_channels = ARRAY_SIZE(mc_s1g_channels),
-		.s1g_channels = mc_s1g_channels,
+		.num_mapped_channels = ARRAY_SIZE(s1g_channels_mc),
+		.s1g_channels = s1g_channels_mc,
 		.channelization_scheme = CHANNELIZATION_SCHEME_NONE,
 };
 
@@ -888,8 +890,8 @@ static const struct morse_dot11ah_ch_map mors_mc_map = {
 static const struct morse_dot11ah_ch_map mors_md_map = {
 		.alpha = CHANNEL_ALPHA_MD,
 		.ops = &mors_ch_ops_default,
-		.num_mapped_channels = ARRAY_SIZE(md_s1g_channels),
-		.s1g_channels = md_s1g_channels,
+		.num_mapped_channels = ARRAY_SIZE(s1g_channels_md),
+		.s1g_channels = s1g_channels_md,
 		.channelization_scheme = CHANNELIZATION_SCHEME_NONE,
 };
 
@@ -897,8 +899,8 @@ static const struct morse_dot11ah_ch_map mors_md_map = {
 static const struct morse_dot11ah_ch_map mors_me_map = {
 		.alpha = CHANNEL_ALPHA_ME,
 		.ops = &mors_ch_ops_default,
-		.num_mapped_channels = ARRAY_SIZE(me_s1g_channels),
-		.s1g_channels = me_s1g_channels,
+		.num_mapped_channels = ARRAY_SIZE(s1g_channels_me),
+		.s1g_channels = s1g_channels_me,
 		.channelization_scheme = CHANNELIZATION_SCHEME_NONE,
 };
 
@@ -906,8 +908,8 @@ static const struct morse_dot11ah_ch_map mors_me_map = {
 static const struct morse_dot11ah_ch_map mors_mk_map = {
 		.alpha = CHANNEL_ALPHA_MK,
 		.ops = &mors_ch_ops_default,
-		.num_mapped_channels = ARRAY_SIZE(mk_s1g_channels),
-		.s1g_channels = mk_s1g_channels,
+		.num_mapped_channels = ARRAY_SIZE(s1g_channels_mk),
+		.s1g_channels = s1g_channels_mk,
 		.channelization_scheme = CHANNELIZATION_SCHEME_NONE,
 };
 
@@ -915,8 +917,8 @@ static const struct morse_dot11ah_ch_map mors_mk_map = {
 static const struct morse_dot11ah_ch_map mors_mt_map = {
 		.alpha = CHANNEL_ALPHA_MT,
 		.ops = &mors_ch_ops_default,
-		.num_mapped_channels = ARRAY_SIZE(mt_s1g_channels),
-		.s1g_channels = mt_s1g_channels,
+		.num_mapped_channels = ARRAY_SIZE(s1g_channels_mt),
+		.s1g_channels = s1g_channels_mt,
 		.channelization_scheme = CHANNELIZATION_SCHEME_NONE,
 };
 
@@ -924,8 +926,8 @@ static const struct morse_dot11ah_ch_map mors_mt_map = {
 static const struct morse_dot11ah_ch_map mors_ni_map = {
 		.alpha = CHANNEL_ALPHA_NI,
 		.ops = &mors_ch_ops_default,
-		.num_mapped_channels = ARRAY_SIZE(ni_s1g_channels),
-		.s1g_channels = ni_s1g_channels,
+		.num_mapped_channels = ARRAY_SIZE(s1g_channels_ni),
+		.s1g_channels = s1g_channels_ni,
 		.channelization_scheme = CHANNELIZATION_SCHEME_NONE,
 };
 
@@ -933,8 +935,8 @@ static const struct morse_dot11ah_ch_map mors_ni_map = {
 static const struct morse_dot11ah_ch_map mors_nl_map = {
 		.alpha = CHANNEL_ALPHA_NL,
 		.ops = &mors_ch_ops_default,
-		.num_mapped_channels = ARRAY_SIZE(nl_s1g_channels),
-		.s1g_channels = nl_s1g_channels,
+		.num_mapped_channels = ARRAY_SIZE(s1g_channels_nl),
+		.s1g_channels = s1g_channels_nl,
 		.channelization_scheme = CHANNELIZATION_SCHEME_NONE,
 };
 
@@ -942,8 +944,8 @@ static const struct morse_dot11ah_ch_map mors_nl_map = {
 static const struct morse_dot11ah_ch_map mors_no_map = {
 		.alpha = CHANNEL_ALPHA_NO,
 		.ops = &mors_ch_ops_default,
-		.num_mapped_channels = ARRAY_SIZE(no_s1g_channels),
-		.s1g_channels = no_s1g_channels,
+		.num_mapped_channels = ARRAY_SIZE(s1g_channels_no),
+		.s1g_channels = s1g_channels_no,
 		.channelization_scheme = CHANNELIZATION_SCHEME_NONE,
 };
 
@@ -951,8 +953,8 @@ static const struct morse_dot11ah_ch_map mors_no_map = {
 static const struct morse_dot11ah_ch_map mors_pa_map = {
 		.alpha = CHANNEL_ALPHA_PA,
 		.ops = &mors_ch_ops_default,
-		.num_mapped_channels = ARRAY_SIZE(pa_s1g_channels),
-		.s1g_channels = pa_s1g_channels,
+		.num_mapped_channels = ARRAY_SIZE(s1g_channels_pa),
+		.s1g_channels = s1g_channels_pa,
 		.channelization_scheme = CHANNELIZATION_SCHEME_NONE,
 };
 
@@ -960,8 +962,8 @@ static const struct morse_dot11ah_ch_map mors_pa_map = {
 static const struct morse_dot11ah_ch_map mors_pl_map = {
 		.alpha = CHANNEL_ALPHA_PL,
 		.ops = &mors_ch_ops_default,
-		.num_mapped_channels = ARRAY_SIZE(pl_s1g_channels),
-		.s1g_channels = pl_s1g_channels,
+		.num_mapped_channels = ARRAY_SIZE(s1g_channels_pl),
+		.s1g_channels = s1g_channels_pl,
 		.channelization_scheme = CHANNELIZATION_SCHEME_NONE,
 };
 
@@ -969,8 +971,8 @@ static const struct morse_dot11ah_ch_map mors_pl_map = {
 static const struct morse_dot11ah_ch_map mors_pt_map = {
 		.alpha = CHANNEL_ALPHA_PT,
 		.ops = &mors_ch_ops_default,
-		.num_mapped_channels = ARRAY_SIZE(pt_s1g_channels),
-		.s1g_channels = pt_s1g_channels,
+		.num_mapped_channels = ARRAY_SIZE(s1g_channels_pt),
+		.s1g_channels = s1g_channels_pt,
 		.channelization_scheme = CHANNELIZATION_SCHEME_NONE,
 };
 
@@ -978,8 +980,8 @@ static const struct morse_dot11ah_ch_map mors_pt_map = {
 static const struct morse_dot11ah_ch_map mors_ro_map = {
 		.alpha = CHANNEL_ALPHA_RO,
 		.ops = &mors_ch_ops_default,
-		.num_mapped_channels = ARRAY_SIZE(ro_s1g_channels),
-		.s1g_channels = ro_s1g_channels,
+		.num_mapped_channels = ARRAY_SIZE(s1g_channels_ro),
+		.s1g_channels = s1g_channels_ro,
 		.channelization_scheme = CHANNELIZATION_SCHEME_NONE,
 };
 
@@ -987,8 +989,8 @@ static const struct morse_dot11ah_ch_map mors_ro_map = {
 static const struct morse_dot11ah_ch_map mors_rs_map = {
 		.alpha = CHANNEL_ALPHA_RS,
 		.ops = &mors_ch_ops_default,
-		.num_mapped_channels = ARRAY_SIZE(rs_s1g_channels),
-		.s1g_channels = rs_s1g_channels,
+		.num_mapped_channels = ARRAY_SIZE(s1g_channels_rs),
+		.s1g_channels = s1g_channels_rs,
 		.channelization_scheme = CHANNELIZATION_SCHEME_NONE,
 };
 
@@ -996,8 +998,8 @@ static const struct morse_dot11ah_ch_map mors_rs_map = {
 static const struct morse_dot11ah_ch_map mors_se_map = {
 		.alpha = CHANNEL_ALPHA_SE,
 		.ops = &mors_ch_ops_default,
-		.num_mapped_channels = ARRAY_SIZE(se_s1g_channels),
-		.s1g_channels = se_s1g_channels,
+		.num_mapped_channels = ARRAY_SIZE(s1g_channels_se),
+		.s1g_channels = s1g_channels_se,
 		.channelization_scheme = CHANNELIZATION_SCHEME_NONE,
 };
 
@@ -1005,8 +1007,8 @@ static const struct morse_dot11ah_ch_map mors_se_map = {
 static const struct morse_dot11ah_ch_map mors_si_map = {
 		.alpha = CHANNEL_ALPHA_SI,
 		.ops = &mors_ch_ops_default,
-		.num_mapped_channels = ARRAY_SIZE(si_s1g_channels),
-		.s1g_channels = si_s1g_channels,
+		.num_mapped_channels = ARRAY_SIZE(s1g_channels_si),
+		.s1g_channels = s1g_channels_si,
 		.channelization_scheme = CHANNELIZATION_SCHEME_NONE,
 };
 
@@ -1014,8 +1016,8 @@ static const struct morse_dot11ah_ch_map mors_si_map = {
 static const struct morse_dot11ah_ch_map mors_sk_map = {
 		.alpha = CHANNEL_ALPHA_SK,
 		.ops = &mors_ch_ops_default,
-		.num_mapped_channels = ARRAY_SIZE(sk_s1g_channels),
-		.s1g_channels = sk_s1g_channels,
+		.num_mapped_channels = ARRAY_SIZE(s1g_channels_sk),
+		.s1g_channels = s1g_channels_sk,
 		.channelization_scheme = CHANNELIZATION_SCHEME_NONE,
 };
 
@@ -1023,8 +1025,8 @@ static const struct morse_dot11ah_ch_map mors_sk_map = {
 static const struct morse_dot11ah_ch_map mors_sm_map = {
 		.alpha = CHANNEL_ALPHA_SM,
 		.ops = &mors_ch_ops_default,
-		.num_mapped_channels = ARRAY_SIZE(sm_s1g_channels),
-		.s1g_channels = sm_s1g_channels,
+		.num_mapped_channels = ARRAY_SIZE(s1g_channels_sm),
+		.s1g_channels = s1g_channels_sm,
 		.channelization_scheme = CHANNELIZATION_SCHEME_NONE,
 };
 
@@ -1032,8 +1034,17 @@ static const struct morse_dot11ah_ch_map mors_sm_map = {
 static const struct morse_dot11ah_ch_map mors_tr_map = {
 		.alpha = CHANNEL_ALPHA_TR,
 		.ops = &mors_ch_ops_default,
-		.num_mapped_channels = ARRAY_SIZE(tr_s1g_channels),
-		.s1g_channels = tr_s1g_channels,
+		.num_mapped_channels = ARRAY_SIZE(s1g_channels_tr),
+		.s1g_channels = s1g_channels_tr,
+		.channelization_scheme = CHANNELIZATION_SCHEME_NONE,
+};
+
+/* TW map */
+static const struct morse_dot11ah_ch_map mors_tw_map = {
+		.alpha = CHANNEL_ALPHA_TW,
+		.ops = &mors_ch_ops_default,
+		.num_mapped_channels = ARRAY_SIZE(s1g_channels_tw),
+		.s1g_channels = s1g_channels_tw,
 		.channelization_scheme = CHANNELIZATION_SCHEME_NONE,
 };
 
@@ -1041,8 +1052,8 @@ static const struct morse_dot11ah_ch_map mors_tr_map = {
 static const struct morse_dot11ah_ch_map mors_ua_map = {
 		.alpha = CHANNEL_ALPHA_UA,
 		.ops = &mors_ch_ops_default,
-		.num_mapped_channels = ARRAY_SIZE(ua_s1g_channels),
-		.s1g_channels = ua_s1g_channels,
+		.num_mapped_channels = ARRAY_SIZE(s1g_channels_ua),
+		.s1g_channels = s1g_channels_ua,
 		.channelization_scheme = CHANNELIZATION_SCHEME_NONE,
 };
 
@@ -1050,8 +1061,8 @@ static const struct morse_dot11ah_ch_map mors_ua_map = {
 static const struct morse_dot11ah_ch_map mors_ug_map = {
 		.alpha = CHANNEL_ALPHA_UG,
 		.ops = &mors_ch_ops_default,
-		.num_mapped_channels = ARRAY_SIZE(ug_s1g_channels),
-		.s1g_channels = ug_s1g_channels,
+		.num_mapped_channels = ARRAY_SIZE(s1g_channels_ug),
+		.s1g_channels = s1g_channels_ug,
 		.channelization_scheme = CHANNELIZATION_SCHEME_NONE,
 };
 
@@ -1059,8 +1070,17 @@ static const struct morse_dot11ah_ch_map mors_ug_map = {
 static const struct morse_dot11ah_ch_map mors_va_map = {
 		.alpha = CHANNEL_ALPHA_VA,
 		.ops = &mors_ch_ops_default,
-		.num_mapped_channels = ARRAY_SIZE(va_s1g_channels),
-		.s1g_channels = va_s1g_channels,
+		.num_mapped_channels = ARRAY_SIZE(s1g_channels_va),
+		.s1g_channels = s1g_channels_va,
+		.channelization_scheme = CHANNELIZATION_SCHEME_NONE,
+};
+
+/* Generated passive-scan region - see the DOC comment in reg.c */
+static const struct morse_dot11ah_ch_map mors_00_map = {
+		.alpha = CHANNEL_ALPHA_00,
+		.ops = &mors_ch_ops_default,
+		.num_mapped_channels = ARRAY_SIZE(s1g_channels_00),
+		.s1g_channels = s1g_channels_00,
 		.channelization_scheme = CHANNELIZATION_SCHEME_NONE,
 };
 
@@ -1137,11 +1157,13 @@ const struct morse_dot11ah_ch_map *mapped_channels[] = {
 	&mors_sm_map,
 	&mors_sv_map,
 	&mors_tr_map,
+	&mors_tw_map,
 	&mors_ua_map,
 	&mors_ug_map,
 	&mors_us_map,
 	&mors_uy_map,
 	&mors_va_map,
+	&mors_00_map,
 };
 
 static const struct morse_dot11ah_ch_map *__mors_s1g_map;

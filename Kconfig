@@ -192,6 +192,14 @@ config MORSE_ENABLE_WIPHY
 	  Say Y here to use FullMAC mode by default when the enable_wiphy modparam is absent.
 	  Otherwise SoftMAC mode is used by default.
 
+config MORSE_ENABLE_FNO
+    bool "Enable Linux FNO mode by default"
+    default n
+    help
+      Linux FNO mode is selected by the enable_fno modparam.
+      Say Y here to use Linux FNO mode by default when the enable_fno modparam is absent.
+      Otherwise SoftMAC mode is used by default.
+      This should not be set to Y when MORSE_ENABLE_WIPHY is set to Y.
 
 config MORSE_REATTACH_HW
 	bool "Enable HW reattach mode by default"

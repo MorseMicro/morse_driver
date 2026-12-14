@@ -15,6 +15,7 @@
 #include "ipmon.h"
 #include "mac.h"
 #include "morse.h"
+#include "ps.h"
 #include "trace.h"
 #include "twt.h"
 #include "vendor_ie.h"
@@ -419,6 +420,15 @@ static int read_restart_count(struct seq_file *file, void *data)
 	return 0;
 }
 
+static int read_bus_error_count(struct seq_file *file, void *data)
+{
+	struct morse *mors = dev_get_drvdata(file->private);
+
+	seq_printf(file, "%u\n", mors->recovery.bus_error_count);
+
+	return 0;
+}
+
 static int read_file_yaps_benchmark(struct seq_file *file, void *data)
 {
 	struct morse *mors = dev_get_drvdata(file->private);
@@ -434,6 +444,7 @@ static int read_file_pagesets(struct seq_file *file, void *data)
 	int i;
 	struct morse *mors = dev_get_drvdata(file->private);
 
+	morse_chip_if_skbqs_show(mors, file);
 	for (i = 0; i < mors->chip_if->pageset_count; i++) {
 		seq_printf(file, "[%d]:\n", i);
 		morse_pageset_show(mors, &mors->chip_if->pagesets[i], file);
@@ -446,6 +457,7 @@ static int read_file_yaps(struct seq_file *file, void *data)
 {
 	struct morse *mors = dev_get_drvdata(file->private);
 
+	morse_chip_if_skbqs_show(mors, file);
 	morse_yaps_show(mors->chip_if->yaps, file);
 
 	return 0;
@@ -657,7 +669,7 @@ static ssize_t morse_debug_driver_restart_write(struct file *file, const char __
 		return -EINVAL;
 	if (value != 1)
 		return -EINVAL;
-	schedule_work(&mors->recovery.driver_restart);
+	morse_watchdog_driver_restart(mors);
 	return count;
 }
 
@@ -1079,8 +1091,60 @@ static int get_tx_sta_summary_tbl(struct seq_file *file, void *data)
 	return ret;
 }
 
+static ssize_t morse_debug_force_wake_read(struct file *file, char __user *user_buf,
+					size_t count, loff_t *ppos)
+{
+	struct morse *mors = file->private_data;
+	char buf[4];
+	size_t len;
+
+	len = scnprintf(buf, sizeof(buf), "%d\n", READ_ONCE(mors->debug.force_wake));
+
+	return simple_read_from_buffer(user_buf, count, ppos, buf, len);
+}
+
+static ssize_t morse_debug_force_wake_write(struct file *file, const char __user *user_buf,
+					 size_t count, loff_t *ppos)
+{
+	struct morse *mors = file->private_data;
+	bool value;
+	int ret;
+
+	ret = kstrtobool_from_user(user_buf, count, &value);
+	if (ret)
+		return ret;
+
+	mutex_lock(&mors->lock);
+	if (value != mors->debug.force_wake) {
+		if (value) {
+			morse_ps_wakers_inc(mors);
+			morse_ps_force_eval(mors);
+		} else {
+			morse_ps_wakers_dec(mors);
+			morse_ps_queue_eval(mors);
+		}
+		WRITE_ONCE(mors->debug.force_wake, value);
+	}
+	mutex_unlock(&mors->lock);
+
+	return count;
+}
+
+static const struct file_operations force_wake_fops = {
+	.open = simple_open,
+#if KERNEL_VERSION(6, 12, 0) > LINUX_VERSION_CODE
+	.llseek = no_llseek,
+#endif
+	.write = morse_debug_force_wake_write,
+	.read = morse_debug_force_wake_read
+};
+
 int morse_init_debug(struct morse *mors, struct dentry *entry)
 {
+	bool has_wiphy = true;
+
+	has_wiphy = !is_fno_mode();
+
 	mors->debug.debugfs_phy = debugfs_create_dir("morse", entry);
 
 	if (!mors->debug.debugfs_phy)
@@ -1094,28 +1158,36 @@ int morse_init_debug(struct morse *mors, struct dentry *entry)
 				    mors->debug.debugfs_phy, read_hostsync_stats);
 #endif
 
-	debugfs_create_devm_seqfile(mors->dev, "firmware_path",
-				    mors->debug.debugfs_phy, read_firmware_path);
+	if (has_wiphy) {
+		debugfs_create_devm_seqfile(mors->dev, "firmware_path",
+					    mors->debug.debugfs_phy, read_firmware_path);
 
-	debugfs_create_devm_seqfile(mors->dev, "vendor_info",
-				    mors->debug.debugfs_phy, read_vendor_info_tbl);
+		debugfs_create_devm_seqfile(mors->dev, "vendor_info",
+					    mors->debug.debugfs_phy, read_vendor_info_tbl);
 
-	debugfs_create_devm_seqfile(mors->dev, "ap_info", mors->debug.debugfs_phy, read_ap_info);
+		debugfs_create_devm_seqfile(mors->dev, "ap_info",
+					    mors->debug.debugfs_phy, read_ap_info);
 
-	debugfs_create_devm_seqfile(mors->dev, "twt_sta_agreements",
-				    mors->debug.debugfs_phy, read_twt_sta_agreements);
+		debugfs_create_devm_seqfile(mors->dev, "twt_sta_agreements",
+					    mors->debug.debugfs_phy, read_twt_sta_agreements);
 
-	debugfs_create_devm_seqfile(mors->dev, "twt_wi_tree",
-				    mors->debug.debugfs_phy, read_twt_wi_tree);
+		debugfs_create_devm_seqfile(mors->dev, "twt_wi_tree",
+					    mors->debug.debugfs_phy, read_twt_wi_tree);
 
-	debugfs_create_devm_seqfile(mors->dev, "sta_tx_count_table",
-				    mors->debug.debugfs_phy, get_tx_sta_summary_tbl);
+		debugfs_create_devm_seqfile(mors->dev, "sta_tx_count_table",
+					    mors->debug.debugfs_phy, get_tx_sta_summary_tbl);
 
-	debugfs_create_devm_seqfile(mors->dev, "dump_raw_configs",
-				    mors->debug.debugfs_phy, dump_raw_configs);
+		debugfs_create_devm_seqfile(mors->dev, "dump_raw_configs",
+					    mors->debug.debugfs_phy, dump_raw_configs);
+	}
 
 	debugfs_create_devm_seqfile(mors->dev, "restarts",
 				    mors->debug.debugfs_phy, read_restart_count);
+
+	debugfs_create_devm_seqfile(mors->dev, "bus_error_count",
+				    mors->debug.debugfs_phy, read_bus_error_count);
+
+	debugfs_create_file("force_wake", 0600, mors->debug.debugfs_phy, mors, &force_wake_fops);
 
 	if (mors->chip_if->active_chip_if == MORSE_CHIP_IF_YAPS) {
 		debugfs_create_devm_seqfile(mors->dev, "yaps_benchmark",
@@ -1168,8 +1240,10 @@ int morse_init_debug(struct morse *mors, struct dentry *entry)
 #endif
 
 #ifdef CONFIG_MORSE_RC
-	mmrc_s1g_add_sta_debugfs(mors);
-	mmrc_s1g_add_mesh_debugfs(mors);
+	if (has_wiphy) {
+		mmrc_s1g_add_sta_debugfs(mors);
+		mmrc_s1g_add_mesh_debugfs(mors);
+	}
 #endif
 
 	return morse_log_add_debugfs(mors);

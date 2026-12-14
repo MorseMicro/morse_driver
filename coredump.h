@@ -9,6 +9,14 @@
 
 #define MORSE_COREDUMP_FILE_VERSION      (1)
 
+/**
+ * define MORSE_COREDUMP_TIMEOUT_MS - Timeout in milliseconds for device coredumps.
+ *
+ * Bus coredump takes <1 second but userspace JTAG coredumping script may take up to 30 seconds.
+ * Allow 60 seconds to cover the worst case.
+ */
+#define MORSE_COREDUMP_TIMEOUT_MS 60000
+
 /* List of available methods to generate a coredump */
 enum morse_coredump_method {
 	/* Method for coredump is to call out to an external userspace script */
@@ -145,15 +153,6 @@ void morse_coredump_remove_crash_info_locations(struct morse *mors);
  * @str: The name of binary (or NULL to clear)
  */
 void morse_coredump_set_fw_binary_str(struct morse *mors, const char *str);
-
-/**
- * morse_coredump_set_fw_version_str() - Store the name of fw version string
- *                                       stored int the chip.
- *
- * @mors: Morse chip object
- * @str: The version string (or NULL to clear)
- */
-void morse_coredump_set_fw_version_str(struct morse *mors, const char *str);
 
 /**
  * morse_coredump_reason_to_str() - Convert coredump reason to string

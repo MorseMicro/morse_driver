@@ -12,14 +12,6 @@
 
 #include "skbq.h"
 
-/**
- * Number of TX queues used to store different priority packets
- *
- * Nominally, this should be equal to the number of QoS queues the chip supports
- *
- */
-#define YAPS_TX_SKBQ_MAX			4
-
 extern const struct chip_if_ops morse_yaps_ops;
 
 enum morse_yaps_to_chip_q {
@@ -59,12 +51,6 @@ struct morse_yaps {
 	struct morse_yaps_hw_aux_data *aux_data;
 
 	const struct morse_yaps_ops *ops;
-	struct morse_skbq data_tx_qs[YAPS_TX_SKBQ_MAX];
-	struct morse_skbq beacon_q;
-	struct morse_skbq mgmt_q;
-	struct morse_skbq data_rx_q;
-	struct morse_skbq cmd_q;
-	struct morse_skbq cmd_resp_q;
 
 	atomic_t benchmark_cnt_fc;
 	atomic_t benchmark_cnt_tc;
@@ -74,8 +60,6 @@ struct morse_yaps {
 		unsigned long retry_expiry;
 		bool is_full;
 	} chip_queue_full;
-
-	u8 flags;
 
 	/**
 	 * @finish: Chip interface is stopping, new work should not be enqueued.
@@ -144,11 +128,10 @@ struct morse_yaps_ops {
  *
  * @mors: Morse chip instance
  * @yaps: Pointer to yaps struct to initialise
- * @flags: Yaps flags (see yaps.h)
  *
  * @return: Error code
  */
-int morse_yaps_init(struct morse *mors, struct morse_yaps *yaps, u8 flags);
+int morse_yaps_init(struct morse *mors, struct morse_yaps *yaps);
 
 /**
  * Prints info about the yaps instance to a file.
@@ -171,31 +154,6 @@ void morse_yaps_finish(struct morse_yaps *yaps);
  * @work: Pointer to work struct.
  */
 void morse_yaps_work(struct work_struct *work);
-
-/**
- * Work function to remove stale pending tx SKBs
- *
- * @work: Pointer to the work struct.
- */
-void morse_yaps_stale_tx_work(struct work_struct *work);
-
-/**
- * Return a count of all the TX SKBs awaiting a status return
- *
- * @mors: Morse chip instance
- *
- * @return int
- */
-int morse_yaps_get_tx_status_pending_count(struct morse *mors);
-
-/**
- * Return a count of all the TX SKBs buffered
- *
- * @mors: Morse chip instance
- *
- * @return int
- */
-int morse_yaps_get_tx_buffered_count(struct morse *mors);
 
 /**
  * Runs a benchmark and prints info about the yaps performance to a file.

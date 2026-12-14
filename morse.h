@@ -99,8 +99,14 @@
 /**
  * Value to use for overriding sk_pacing_shift. This influences the kernel's TCP queuing behaviour
  * and improves TCP throughput.
+ *
+ * Kernels older than 4.15 set a shift that will push more into the networking stack.
  */
+#if KERNEL_VERSION(4, 15, 0) > LINUX_VERSION_CODE
 #define SK_PACING_SHIFT (3)
+#else
+#define SK_PACING_SHIFT (5)
+#endif
 
 /* Generate a device ID from chip ID, revision and chip type */
 #define MORSE_DEVICE_ID(chip_id, chip_rev, chip_type) \
@@ -237,6 +243,34 @@ struct morse_ps {
 	struct completion *awake;
 };
 
+/**
+ * enum fno_status_routing - WLAN routing mode, mirrors enum mmagic_wlan_routing in the firmware.
+ */
+enum fno_status_routing {
+	/** @FNO_STATUS_ROUTING_UNSET: Firmware has not applied the routing config yet */
+	FNO_STATUS_ROUTING_UNSET = 0,
+	/** @FNO_STATUS_ROUTING_INTERNAL: Traffic stays on the chip, the netdev carries none */
+	FNO_STATUS_ROUTING_INTERNAL = 1,
+	/** @FNO_STATUS_ROUTING_EXTERNAL: Traffic is carried to the netdev */
+	FNO_STATUS_ROUTING_EXTERNAL = 2,
+	/** @FNO_STATUS_ROUTING_BRIDGE: Traffic is bridged between the chip and the netdev */
+	FNO_STATUS_ROUTING_BRIDGE = 3,
+};
+
+/**
+ * struct morse_fno - State for Full Network Offload mode (see fno.c).
+ */
+struct morse_fno {
+	/** @status_addr: Chip address of the FNO status register, from the extended host table */
+	u32 status_addr;
+	/** @routing: WLAN routing mode from the last FNO status read */
+	enum fno_status_routing routing;
+	/** @status_work: Reads the FNO status word and applies it to the netdev */
+	struct work_struct status_work;
+	/** @wq: Runs status_work, see morse_fno_status_work() */
+	struct workqueue_struct *wq;
+};
+
 /* Morse ACI map for page metadata */
 enum morse_page_aci {
 	MORSE_ACI_BE = 0,
@@ -332,6 +366,11 @@ struct morse_sta {
 	int assoc_req_count;
 	/** Count of how many reassociation requests we have to process */
 	int reassoc_req_count;
+	/** Whether a deauth or disassoc for this STA has passed through the driver since its last
+	 * (re)association request, meaning the STA is really disconnecting and is not likely to
+	 * be added again shortly afterwards.
+	 */
+	bool disconnected;
 	/** When to timeout this record (used in backup) */
 	unsigned long timeout;
 	/** The address of this sta */
@@ -357,8 +396,8 @@ struct morse_sta {
 #ifdef CONFIG_MORSE_RC
 	/** Morse Micro RC info*/
 	struct morse_rc_sta rc;
-	struct mmrc_rate last_sta_tx_rate;
-	struct mmrc_rate last_sta_rx_rate;
+	struct mmrc_rate last_best_rate __aligned(4);
+	struct mmrc_rate last_tx_rate __aligned(4);
 	/** Work to handle mmrc reinitialisation on a peer bandwidth change */
 	struct work_struct rc_update_work;
 #endif
@@ -602,6 +641,12 @@ struct morse_vif {
 
 	/* Is power save enabled for this interface */
 	bool is_ps_enabled;
+	/*
+	 * TODO: We need to update comments in some of the fields
+	 * to be not FullMAC exclusive. e.g. ndev
+	 */
+	/* true when FNO interface is up */
+	bool fno_started;
 
 	/**
 	 * Used to keep track of time for beacons
@@ -1012,6 +1057,7 @@ struct morse_debug {
 		int enabled_channel_mask;
 	} hostif_log;
 #endif
+	bool force_wake;
 	struct dentry *debugfs_logging;
 };
 
@@ -1047,6 +1093,25 @@ struct morse_watchdog {
 	int paused;
 };
 
+/**
+ * struct morse_heartbeat - Cached heartbeat configuration.
+ *
+ * Restored after driver-managed recovery, which reloads the firmware and discards it.
+ *
+ * @enabled: Applied successfully and not since disabled.
+ * @interval_ms: Maximum gap between two pulses (msecs).
+ * @gpio: GPIO being pulsed.
+ * @flags: Configuration flags (MORSE_CMD_HEARTBEAT_FLAGS_*).
+ * @pulse_width_ms: Pulse width (msecs), 0 for the firmware default.
+ */
+struct morse_heartbeat {
+	bool enabled;
+	u32 interval_ms;
+	s32 gpio;
+	u32 flags;
+	u32 pulse_width_ms;
+};
+
 struct morse_stale_tx_status {
 	/* Protect stale Tx status queue handling and timer functions */
 	spinlock_t lock;
@@ -1066,8 +1131,8 @@ struct mcast_filter {
 enum morse_state_flags {
 	/** Pushing/Pulling from the mac80211 DATA Qs have been stopped */
 	MORSE_STATE_FLAG_DATA_QS_STOPPED,
-	/** Sending TX data to the chip has been stopped */
-	MORSE_STATE_FLAG_DATA_TX_STOPPED,
+	/** The HW has requested further transmit enqueue to be blocked */
+	MORSE_STATE_FLAG_HW_BLOCKS_TX_ENQUEUE,
 	/** Regulatory domain has been set by the user using `iw reg set` */
 	MORSE_STATE_FLAG_REGDOM_SET_BY_USER,
 	/** Regulatory domain is set in the OTP */
@@ -1084,6 +1149,16 @@ enum morse_state_flags {
 	MORSE_STATE_FLAG_SYSTEM_IN_SUSPEND,
 	/** Driver is being removed or probe failed */
 	MORSE_STATE_FLAG_STOPPING,
+	/** HW stop notification received and not yet handled by a restart */
+	MORSE_STATE_FLAG_HW_STOP_PENDING,
+};
+
+/** Event flags to signal traffic control events */
+enum morse_traffic_control_flags {
+	/** HW is requesting TX enqueue to be blocked */
+	MORSE_TRAFFIC_CONTROL_HW_TX_ENQUEUE_PAUSE,
+	/** HW is requesting TX enqueue to be resumed */
+	MORSE_TRAFFIC_CONTROL_HW_TX_ENQUEUE_RESUME,
 };
 
 /**
@@ -1098,6 +1173,8 @@ enum morse_state_flags {
 struct morse_persistent_vif_configs {
 	/** VIF mac address */
 	u8 addr[ETH_ALEN];
+	/** Interface type the config was created for */
+	enum nl80211_iftype type;
 	/** BSS stats config */
 	struct morse_bss_stats_config bss_stats_conf;
 	/** TWT config with active agreement */
@@ -1154,6 +1231,8 @@ struct morse {
 	 * then the corresponding version field will be 0.
 	 */
 	struct morse_sw_version sw_ver;
+	/** Firmware version string, empty if not known. Add one for NUL terminator. */
+	char fw_version[MORSE_CMD_MAX_VERSION_LEN + 1];
 	u8 macaddr[ETH_ALEN];
 	u8 country[MORSE_COUNTRY_LEN];
 
@@ -1238,6 +1317,10 @@ struct morse {
 		bool started;
 		/** Is the MLME reconfiguring the HW? */
 		bool in_reconfig;
+		/** Is airtime fairness (airtime reporting) active? */
+		bool atf;
+		/** Is airtime based queue limiting active? */
+		bool aql;
 	} mlme;
 
 	/* Array of vif pointers, indexed by vif ID. Allocated based on max interfaces supported.
@@ -1275,7 +1358,6 @@ struct morse {
 		u32 size;
 	} bcf;
 
-	struct tasklet_struct tasklet_txq;
 	/* Serialise high-level operations to the morse structure */
 	struct mutex lock;
 	/**
@@ -1294,6 +1376,7 @@ struct morse {
 	/* Work queue used by code directly talking to the chip */
 	struct workqueue_struct *chip_wq;
 	struct work_struct chip_if_work;
+	struct work_struct txq_pull_work;
 	struct work_struct usb_irq_work;
 
 	/* Used to periodically check for stale tx skbs */
@@ -1305,6 +1388,8 @@ struct morse {
 
 	struct morse_ps ps;
 
+	struct morse_fno fno;
+
 	/* U-APSD status per Access Category (bitfield) */
 	u8 uapsd_per_ac;
 
@@ -1313,6 +1398,8 @@ struct morse {
 	s32 tx_max_power_mbm;
 
 	bool enable_mbssid_ie;
+	/* Insert the Country IE into long S1G beacons */
+	bool beacon_country_ie;
 	/* Hardware scan is enabled/disabled */
 	bool enable_hw_scan;
 	bool enable_sched_scan;
@@ -1349,10 +1436,22 @@ struct morse {
 		struct work_struct bus_reset;
 		/** @health_check: Work is periodically scheduled to determine HW accesibility */
 		struct work_struct health_check;
-		/** @is_ready: true once restart recovery flow is available for use */
+		/**
+		 * @is_ready: true once probe has fully completed and the restart recovery flow
+		 * is available for use
+		 */
 		bool is_ready;
 		/** @ignore_detach: ignore detach logic on driver removal */
 		bool ignore_detach;
+		/** @bus_error_count: count how many consecutive bus errors have occurred */
+		u32 bus_error_count;
+		/** @is_scheduled: true when a driver restart work is scheduled or executing. */
+		bool is_scheduled;
+		/**
+		 * @bus_auto_recovery: bus auto recover or not. Triggers after @ref
+		 * MORSE_BUS_ERROR_COUNT_TO_AUTO_RECOVERY consecutive bus failures.
+		 */
+		bool bus_auto_recovery;
 	} recovery;
 
 	/** @tx_stale_work: Work to periodically recover / flush outstanding TX SKBs */
@@ -1382,6 +1481,9 @@ struct morse {
 	/* watchdog */
 	struct morse_watchdog watchdog;
 
+	/* Cached heartbeat config, replayed after firmware recovery */
+	struct morse_heartbeat heartbeat;
+
 	/** Multicast filter list */
 	struct mcast_filter *mcast_filter;
 
@@ -1398,8 +1500,6 @@ struct morse {
 	u32 duty_cycle;
 
 	struct {
-		/* read from the FW at runtime, used for coredump metadata filling */
-		const char *fw_ver_str;
 		/* firmware binary name, used for coredump metadata filling */
 		const char *fw_binary_str;
 		/* coredump crash info */
@@ -1464,6 +1564,19 @@ struct morse {
 		bool is_enabled;
 	} scan_res_cache;
 
+	struct {
+		/* Work items are executed on the Chip WQ context */
+		struct work_struct work;
+		/* HW address for traffic control sources */
+		u32 hw_sources_addr;
+		/* Traffic control flags */
+		unsigned long flags;
+		/* Sources of last event */
+		u32 sources;
+		/* TC will sometimes temporarily block the watchdog */
+		bool watchdog_blocked;
+	} traffic_control;
+
 	/* must be last */
 	u8 drv_priv[] __aligned(sizeof(void *));
 
@@ -1491,22 +1604,22 @@ static inline u8 map_mac80211q_2_morse_aci(u16 mac80211queue)
  *
  * @return QoS AC index
  */
-static inline enum morse_page_aci dot11_tid_to_ac(enum qos_tid_up_index tid)
+static inline enum ieee80211_ac_numbers dot11_tid_to_ac(enum qos_tid_up_index tid)
 {
 	switch (tid) {
 	case MORSE_QOS_TID_UP_BK:
 	case MORSE_QOS_TID_UP_xx:
-		return MORSE_ACI_BK;
+		return IEEE80211_AC_BK;
 	case MORSE_QOS_TID_UP_CL:
 	case MORSE_QOS_TID_UP_VI:
-		return MORSE_ACI_VI;
+		return IEEE80211_AC_VI;
 	case MORSE_QOS_TID_UP_VO:
 	case MORSE_QOS_TID_UP_NC:
-		return MORSE_ACI_VO;
+		return IEEE80211_AC_VO;
 	case MORSE_QOS_TID_UP_BE:
 	case MORSE_QOS_TID_UP_EE:
 	default:
-		return MORSE_ACI_BE;
+		return IEEE80211_AC_BE;
 	}
 }
 
@@ -1527,8 +1640,8 @@ void __exit morse_usb_exit(void);
 
 static inline bool morse_is_data_tx_allowed(struct morse *mors)
 {
-	return !test_bit(MORSE_STATE_FLAG_DATA_TX_STOPPED, &mors->state_flags) &&
-	    !test_bit(MORSE_DATA_TRAFFIC_PAUSE_PEND, &mors->chip_if->event_flags);
+	return !test_bit(MORSE_STATE_FLAG_HW_BLOCKS_TX_ENQUEUE, &mors->state_flags) &&
+	       !test_bit(MORSE_TRAFFIC_CONTROL_HW_TX_ENQUEUE_PAUSE, &mors->traffic_control.flags);
 }
 
 static inline struct ieee80211_vif *morse_vif_to_ieee80211_vif(struct morse_vif *mors_vif)
@@ -1549,15 +1662,6 @@ static inline struct morse *morse_vif_to_morse(struct morse_vif *mors_vif)
 static inline struct ieee80211_sta *morse_sta_to_ieee80211_sta(struct morse_sta *msta)
 {
 	return container_of((void *)msta, struct ieee80211_sta, drv_priv);
-}
-
-static inline struct morse_persistent_vif_configs *morse_get_vif_conf_from_id(struct morse *mors,
-		int vif_id)
-{
-	if (vif_id < 0 || vif_id >= mors->max_vifs || !mors->persistent_vif_config.configs)
-		return NULL;
-
-	return &mors->persistent_vif_config.configs[vif_id];
 }
 
 static inline bool morse_test_mode_enabled(uint test_mode)

@@ -46,8 +46,8 @@ static void quiesce_morse_hw(struct morse *mors)
 
 	/* Cancel pending chip work and flush all in-flight data/cmds */
 	cancel_work_sync(&mors->chip_if_work);
-	mors->cfg->ops->flush_tx_data(mors);
-	mors->cfg->ops->flush_cmds(mors);
+	morse_chip_if_flush_tx_data(mors);
+	morse_chip_if_flush_cmds(mors);
 
 	/* Enable global interrupts again */
 	morse_bus_set_irq(mors, true);
